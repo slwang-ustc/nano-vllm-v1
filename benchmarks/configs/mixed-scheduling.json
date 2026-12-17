@@ -1,0 +1,16 @@
+{
+  "simulate": true,
+  "length_mix": ["32:8:60", "257:16:30", "513:32:10"],
+  "num_requests": 40,
+  "seed": 33,
+  "warmup_requests": 3,
+  "ablation": "scheduling",
+  "request_rate_list": [0, 1000],
+  "max_num_batched_tokens_list": [128, 256],
+  "max_num_seqs": 16,
+  "num_kvcache_blocks": 24,
+  "repeat": 2,
+  "slo_ttft_ms": 100,
+  "slo_tpot_ms": 10,
+  "record_steps": true
+}
