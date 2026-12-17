@@ -1,0 +1,128 @@
+# 引擎架构
+
+[English](../en/architecture.md) · **简体中文** · [项目首页](../../README.zh-CN.md)
+
+Nano-vLLM-v1 在单台主机上运行一个引擎。引擎维护请求队列和序列到缓存块的映射，
+推理进程各自持有模型分片，并在 GPU 显存中保存键和值。职责分离后，CPU 模拟器
+可以在不加载模型权重的情况下执行同一套调度逻辑。
+
+## 从输入到输出
+
+| 阶段 | 执行内容 | 源码 |
+|---|---|---|
+| 提交 | 对文本分词或接收 token ID，校验整批请求，为每条序列分配请求 ID。 | [LLMEngine](../../nanovllm/engine/llm_engine.py) |
+| 调度 | 先处理解码，再继续未完成的提示词，最后在 token、序列数和缓存限制内接纳新请求。 | [Scheduler](../../nanovllm/engine/scheduler.py) |
+| 预留 | 保留可复用的前缀块，为本轮选中的 token 区间分配可写块。 | [BlockManager](../../nanovllm/engine/block_manager.py) |
+| 执行 | 构建位置、注意力元数据和物理 KV 槽位。完成模型前向后，仅对本步已处理到当前输入末尾的序列采样。 | [ModelRunner](../../nanovllm/engine/model_runner.py) |
+| 提交计算结果 | 发布新写满的块，推进缓存长度，追加采样 token，释放已完成请求的块引用。 | [Scheduler](../../nanovllm/engine/scheduler.py) |
+| 统计 | 记录每步计数。开启明细后，记录各个输出 token 的产生时间。 | [EngineMetrics](../../nanovllm/engine/metrics.py) |
+
+引擎重复以上过程，直到等待队列和运行队列都为空。一次分块预填充可以只推进
+[KV 缓存](kv-cache.md)，不产生输出 token。[调度器指南](scheduler.md) 用一个
+混合批次演示了逐步执行的过程。
+
+## 运行 Qwen3 稠密模型
+
+使用 Python 3.10–3.12、NVIDIA GPU、支持 CUDA 的 PyTorch 和 NCCL。
+项目还依赖 FlashAttention、Triton、Transformers 和 xxhash。版本要求见
+[项目配置](../../pyproject.toml)。在 GPU 环境中进入仓库根目录安装项目。
+
+```bash
+python -m pip install -e .
+```
+
+执行器会创建 [Qwen3ForCausalLM](../../nanovllm/models/qwen3.py) 实例。
+本地稠密模型目录中需包含分词器、`config.json` 和所有权重分片。
+[权重加载器](../../nanovllm/utils/loader.py) 直接读取模型目录下的
+`*.safetensors` 文件。启动前请检查权重索引中列出的分片是否齐全。
+
+替换模型路径后，将下面的代码保存为 Python 脚本。保留主入口判断，
+避免子进程重复启动引擎。
+
+```python
+from nanovllm import LLM, SamplingParams
+
+
+def main():
+    llm = LLM(
+        "/path/to/Qwen3-14B",
+        tensor_parallel_size=1,
+        enforce_eager=True,
+        max_num_batched_tokens=1024,
+        adaptive_batching=True,
+        dynamic_chunked_prefill=True,
+        enable_metrics=True,
+    )
+    try:
+        prompts = ["Explain prefix caching.", "What is a decode step?"]
+        params = [SamplingParams(temperature=0.6, max_tokens=n) for n in (128, 64)]
+        for result in llm.generate(prompts, params):
+            print(result["text"], len(result["token_ids"]))
+        print(llm.get_metrics()["cache"])
+        print(llm.drain_request_metrics())
+    finally:
+        llm.exit()
+
+
+if __name__ == "__main__":
+    main()
+```
+
+`generate()` 接受字符串列表或由多条 token ID 序列组成的列表。可以整批共用一组
+[SamplingParams](../../nanovllm/sampling_params.py)，也可以每条输入单独设置。
+采样器要求 `temperature > 1e-10`。生成遇到 EOS 时结束，除非启用
+`ignore_eos=True`。达到输出长度上限或上下文上限也会结束。引擎按输入顺序返回
+结果字典。处理聊天消息时，请先按 [example.py](../../example.py) 的示例套用分词器的聊天模板。
+
+手动调度时，`add_request()` 返回请求 ID。`step()` 返回本步完成的
+`(request_id, output_token_ids)` 列表，以及这些已完成请求的输入和输出长度之和。
+要了解每步实际处理量和首 token 时间，可使用[指标接口](metrics.md)。
+
+## 推理执行与张量并行
+
+| [引擎参数](../../nanovllm/config.py) | 默认值 | 作用 |
+|---|---|---|
+| `tensor_parallel_size` | `1` | 每张 GPU 启动一个进程，单机使用 1 至 8 个 rank。 |
+| `max_model_len` | `40960` | 有效上限还受模型支持的最大位置数限制。 |
+| `gpu_memory_utilization` | `0.9` | 引擎根据显存总量的这一比例和预热测得的消耗计算 KV 预算。 |
+| `enforce_eager` | `False` | 设为 `True` 时关闭 CUDA Graph，部分算子仍使用 `torch.compile`。 |
+| `enable_metrics` | `False` | 保存已完成请求的时间明细，直到调用方取走。 |
+
+只需启动一个 Python 进程。引擎会创建其余 rank，通过 `tcp://localhost:2333`
+初始化 NCCL。启动前请确认该端口空闲。张量并行度不能超过可见 GPU 数，
+并且必须能整除注意力头数、KV 头数、词表大小和参与切分的线性层维度。
+
+- **初始化**。各 rank 在加载权重后使用合成输入执行前向，测量显存峰值，再分配 KV。
+  所有 rank 统一采用其中最小的可用块数。[性能测试](benchmark.md) 还会单独预热请求。
+- **传输**。rank 0 将本步的 [StepBatch](../../nanovllm/engine/ipc.py) 序列化一次，
+  通过独立管道发给各工作进程。每条序列携带本步 token 切片、已缓存长度和完整块表。
+  抢占后可据此重建位置，无需传输完整历史。该方式移除了原来的 1 MiB 消息限制，
+  每个工作进程仍需单独发送一次。
+- **注意力计算**。[Triton 内核](../../nanovllm/layers/attention.py) 将 KV 写入指定槽位。
+  预填充和混合批次使用变长 FlashAttention。符合条件的纯解码批次可以回放 CUDA Graph。
+  填充行的槽位为 `-1`，因此跳过 KV 写入。
+- **采样**。如果当前没有需要采样的序列，所有 rank 都跳过语言模型输出层。
+  否则，各 rank 计算各自的词表分片，将 logits 汇集到 rank 0 采样。
+  使用完毕后调用 `exit()` 释放工作进程和管道。
+
+## 验证
+
+在仓库根目录运行[测试套件](../../tests)。调度和模拟测试需要 NumPy 和 xxhash。
+安装 CPU 版 PyTorch 后还可运行使用 CPU 张量和模拟设备调用的执行器测试。
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+CPU 测试覆盖调度、缓存引用、指标计算、超过 1 MiB 的管道消息和
+[实验恢复](experiments.md)。以下硬件验证仍待完成。比较 logits 时应固定 token 历史，
+以免随机采样改变后续输入。
+
+| 硬件验证场景 | 检查内容 |
+|---|---|
+| 单卡 eager | 对比整段和分块预填充的 logits。覆盖 300 token 配 128 预算、1025 token 配 1024 预算，以及 1 和 300 token 混合输入配 256 预算。 |
+| TP 1、2 和 8 的前缀复用 | 重复输入 513 token，将命中 512 token 的结果与冷缓存基线比较，核对所有块引用最终归零。 |
+| TP 2 和 8 的长上下文 | 分别解码 512 条长度为 1024 的序列和 128 条长度为 4096 的序列，检查各 rank 一致性、显存峰值和进程间通信成本。 |
+| CUDA Graph | 比较纯解码与 eager 的结果，包括填充后的批次，确认预填充和混合批次走 eager 路径。 |
+| 工作进程生命周期 | 重复启动与退出，包含受控的工作进程故障，检查端口、管道和进程组是否释放。 |
+| 策略对比 | 在短请求与共享长前缀负载下重复实验，检查预热隔离、设备采样、吞吐、尾延迟、抢占和缓存命中。 |
