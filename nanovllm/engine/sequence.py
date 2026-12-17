@@ -12,18 +12,24 @@ class SequenceStatus(Enum):
 
 
 class Sequence:
-    block_size = 256
     counter = count()
 
-    def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):
+    def __init__(self, token_ids: list[int], sampling_params=SamplingParams(), *, block_size: int = 256):
+        if not token_ids:
+            raise ValueError("Prompt must contain at least one token")
+        if sampling_params.max_tokens <= 0:
+            raise ValueError("max_tokens must be positive")
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
+        self.block_size = block_size
         self.token_ids = copy(token_ids)
         self.last_token = token_ids[-1]
         self.num_tokens = len(self.token_ids)
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
         self.num_new_tokens = 0
+        self.cached_prompt_tokens = 0
+        self.preemptions = 0
         self.block_table = []
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
@@ -42,7 +48,7 @@ class Sequence:
     @property
     def num_completion_tokens(self):
         return self.num_tokens - self.num_prompt_tokens
-    
+
     @property
     def num_context_tokens(self):
         return self.num_cached_tokens + self.num_new_tokens
@@ -68,10 +74,6 @@ class Sequence:
     def num_blocks(self):
         return (self.num_tokens + self.block_size - 1) // self.block_size
 
-    # @property
-    # def last_block_num_tokens(self):
-    #     return self.num_tokens - (self.num_blocks - 1) * self.block_size
-
     def block(self, i):
         assert 0 <= i < self.num_blocks
         return self.token_ids[i*self.block_size: (i+1)*self.block_size]
@@ -81,11 +83,3 @@ class Sequence:
         self.last_token = token_id
         self.num_tokens += 1
         assert self.num_tokens == len(self.token_ids)
-
-    def __getstate__(self):
-        return (self.token_ids, self.last_token, self.num_tokens, self.num_prompt_tokens, \
-                self.num_cached_tokens, self.num_new_tokens, self.block_table, self.temperature)
-
-    def __setstate__(self, state):
-        self.token_ids, self.last_token, self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, \
-            self.num_new_tokens, self.block_table, self.temperature = state

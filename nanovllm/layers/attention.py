@@ -20,7 +20,8 @@ def store_kvcache_kernel(
 ):
     idx = tl.program_id(0)
     slot = tl.load(slot_mapping_ptr + idx)
-    if slot == -1: return
+    if slot == -1:
+        return
     key_offsets = idx * key_stride + tl.arange(0, D)
     value_offsets = idx * value_stride + tl.arange(0, D)
     key = tl.load(key_ptr + key_offsets)
@@ -61,6 +62,14 @@ class Attention(nn.Module):
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+
+        if context.cu_seqlens_q is None:
+            # Decode graphs have one query per row. Our store above already
+            # wrote its KV, so the cache lengths include this step's token.
+            return flash_attn_with_kvcache(
+                q.unsqueeze(1), k_cache, v_cache, cache_seqlens=context.context_lens,
+                block_table=context.block_tables, softmax_scale=self.scale, causal=True,
+            ).squeeze(1)
 
         if context.block_tables is not None:    # prefix cache
             k, v = k_cache, v_cache
