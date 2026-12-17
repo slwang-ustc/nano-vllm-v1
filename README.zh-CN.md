@@ -1,16 +1,17 @@
-# Nano-vLLM-v1
+<h1 align="center">
+  <img src="assets/logo.png" alt="Nano-vLLM-v1" width="510">
+</h1>
 
-[English](README.md) · **简体中文**
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong>
+</p>
 
-Nano-vLLM-v1 是一个面向 **Qwen3 稠密模型**的轻量级推理引擎，适合学习推理框架的工作原理和研究调度策略。
-它基于 [Nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm)，借鉴
-[vLLM V1 的调度机制](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/scheduler.py)，
-在同一步内优先安排解码，再用剩余预算处理预填充。调度器还可根据 KV 缓存压力和解码负载，
-分别调整并发准入上限和预填充预算。
+Nano-vLLM-v1 是一个帮助开发者学习大语言模型推理原理的轻量级推理引擎。
 
-张量并行时，主进程通过独立管道向各工作进程发送本步所需的 token 和调度信息。
-项目还提供请求级与系统级指标，支持可复现的对照实验。你可以在 CPU 上模拟排队、抢占和前缀复用，
-也可以在 NVIDIA GPU 上运行本地模型，测量吞吐量和延迟。
+项目沿用 [Nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm) 的自动前缀缓存和分块预填充，
+新增 [vLLM V1 风格](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/scheduler.py)的预填充与解码混合调度、
+四种请求调度策略和请求级指标统计。[离线与在线基准测试](#基准测试)均支持 CPU 仿真和 GPU 真实推理，
+可生成固定长度、均匀分布或长短混合的请求负载。
 
 ## 核心功能
 
@@ -59,21 +60,8 @@ flowchart LR
 
 ## 快速开始
 
-使用 **Python 3.10–3.12**，在仓库根目录执行以下命令。
-
-### 在 CPU 上体验调度器
-
-以下命令模拟 20 个同时到达的请求。`--length-mix` 的每一项按
-`输入 token 数:输出 token 数:权重` 编写，示例中的权重会生成 12 条短请求、
-6 条中等长度请求和 2 条长请求。模拟器使用合成 token 和虚拟时钟，适合检查
-调度行为。评估硬件吞吐量和推理延迟时，请使用真实模型。
-
-```bash
-python -m pip install numpy xxhash
-python serving_bench.py --simulate --num-requests 20 --request-rate 0 --warmup-requests 0 \
-    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 \
-    --adaptive-batching --dynamic-chunked-prefill
-```
+使用 **Python 3.10–3.12**，在仓库根目录执行命令。没有 GPU 或模型权重时，
+可直接从[基准测试](#基准测试)开始体验调度器。
 
 ### 在 GPU 上生成文本
 
@@ -93,8 +81,59 @@ if __name__ == "__main__":
         llm.exit()
 ```
 
-聊天模板用法见 [example.py](example.py)。要复现 32 次调度对照实验，请阅读
-[实验指南](docs/zh-CN/experiments.md)。
+聊天模板用法见 [example.py](example.py)。
+
+## 基准测试
+
+以下四个示例使用相同的 20 条正式测量请求。`--length-mix` 的每一项按
+`输入 token 数:输出 token 数:权重` 编写，示例中包含 12 条短请求、6 条中等长度请求和 2 条长请求。
+
+- **CPU 仿真**使用虚拟时钟验证调度行为。运行 `python -m pip install numpy xxhash` 安装依赖。
+- **GPU 推理**需要先按上文[配置 GPU 环境](#在-gpu-上生成文本)，再将 `/path/to/Qwen3-14B` 替换为本地模型目录。示例使用单卡，另外执行 10 条预热请求，预热不计入结果。
+
+### 离线基准测试
+
+[`bench.py`](bench.py) 将整批请求一次性提交给 `LLM.generate()`，统计整批完成时间和 token 吞吐量。
+
+**CPU 仿真**
+
+```bash
+python bench.py --simulate --num-requests 20 --seed 33 --warmup-requests 0 \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill
+```
+
+**GPU 推理**
+
+```bash
+python bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --enforce-eager \
+    --num-requests 20 --seed 33 --warmup-requests 10 \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill
+```
+
+### 在线基准测试
+
+[`serving_bench.py`](serving_bench.py) 在进程内模拟请求到达，统计排队时间、首 token 延迟和相邻 token 的生成间隔。
+`--request-rate 8` 表示平均每秒到达 8 个请求，设为 `0` 则所有请求同时到达。
+
+**CPU 仿真**
+
+```bash
+python serving_bench.py --simulate --num-requests 20 --seed 33 --warmup-requests 0 \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill \
+    --request-rate 8 --record-steps --json-output /tmp/nanovllm-serving.json
+```
+
+**GPU 推理**
+
+```bash
+python serving_bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --enforce-eager \
+    --num-requests 20 --seed 33 --warmup-requests 10 \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill \
+    --request-rate 8 --record-steps --json-output /tmp/nanovllm-serving-gpu.json
+```
+
+在 8 张 GPU 上测试 Qwen3-14B 时，将任一 GPU 命令中的参数改为 `--tensor-parallel-size 8`。
+参数扫描和调度策略对比见[实验指南](docs/zh-CN/experiments.md)。
 
 ## 技术文档
 

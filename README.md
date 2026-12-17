@@ -1,19 +1,18 @@
-# Nano-vLLM-v1
+<h1 align="center">
+  <img src="assets/logo.png" alt="Nano-vLLM-v1" width="510">
+</h1>
 
-**English** · [简体中文](README.zh-CN.md)
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-Nano-vLLM-v1 is a lightweight inference engine for **dense Qwen3 models**, designed
-for learning how LLM inference works and experimenting with scheduling policies.
-It extends [Nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm) with a
-[vLLM V1-style scheduler](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/scheduler.py)
-that schedules decode first and uses the remaining token budget for prefill in
-the same step. It can adjust admission limits as KV cache pressure changes and
-scale the prefill budget with decode demand.
+Nano-vLLM-v1 is a lightweight engine for learning how LLM inference works.
 
-Each tensor-parallel worker receives the current step's tokens and scheduling
-metadata over a dedicated pipe. Request and system metrics support reproducible
-comparisons. Simulate queues, preemption and prefix reuse on a CPU, or run a
-local model on NVIDIA GPUs to measure throughput and latency.
+It builds on [Nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm)'s automatic
+prefix caching and chunked prefill, adding [vLLM V1-style](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/sched/scheduler.py)
+mixed prefill and decode, four scheduling policies and request-level metrics.
+Its [offline and online benchmarks](#benchmarks) support CPU simulation and real
+GPU inference with fixed, uniformly sampled or mixed request lengths.
 
 ## Key features
 
@@ -65,21 +64,8 @@ flowchart LR
 
 ## Quick start
 
-Use **Python 3.10–3.12** and run the commands from the repository root.
-
-### Try the scheduler on CPU
-
-Simulate 20 requests arriving together. Each `--length-mix` entry specifies
-`input_tokens:output_tokens:weight`. The weights below give 12 short, 6 medium
-and 2 long requests. The simulator uses synthetic tokens and a virtual clock.
-Use it to check scheduling decisions. Measuring performance requires real inference.
-
-```bash
-python -m pip install numpy xxhash
-python serving_bench.py --simulate --num-requests 20 --request-rate 0 --warmup-requests 0 \
-    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 \
-    --adaptive-batching --dynamic-chunked-prefill
-```
+Use **Python 3.10–3.12** from the repository root. To try the scheduler
+without a GPU or model weights, skip to [Benchmarks](#benchmarks).
 
 ### Generate text on GPU
 
@@ -100,8 +86,61 @@ if __name__ == "__main__":
         llm.exit()
 ```
 
-See [example.py](example.py) for chat templates and the
-[experiment guide](docs/en/experiments.md) for a reproducible 32-trial comparison.
+See [example.py](example.py) for chat templates.
+
+## Benchmarks
+
+All four examples use the same 20 measured requests. Each `--length-mix` entry specifies
+`input_tokens:output_tokens:weight`, giving 12 short, 6 medium and 2 long requests.
+
+- **CPU simulation** uses a virtual clock to check scheduling. Install dependencies with `python -m pip install numpy xxhash`.
+- **GPU inference** uses the [GPU setup](#generate-text-on-gpu) above. Replace `/path/to/Qwen3-14B` with your checkpoint directory. The examples use one GPU and exclude 10 warmup requests from the results.
+
+### Offline benchmark
+
+[`bench.py`](bench.py) submits the entire batch to `LLM.generate()` and reports
+batch completion time and token throughput.
+
+**CPU simulation**
+
+```bash
+python bench.py --simulate --num-requests 20 --seed 33 --warmup-requests 0 \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill
+```
+
+**GPU inference**
+
+```bash
+python bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --enforce-eager \
+    --num-requests 20 --seed 33 --warmup-requests 10 \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill
+```
+
+### Online benchmark
+
+[`serving_bench.py`](serving_bench.py) replays arrivals in process and measures
+queueing, time to first token and inter-token latency. Use `--request-rate 8`
+for an average of eight requests per second or `0` for a burst.
+
+**CPU simulation**
+
+```bash
+python serving_bench.py --simulate --num-requests 20 --seed 33 --warmup-requests 0 \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill \
+    --request-rate 8 --record-steps --json-output /tmp/nanovllm-serving.json
+```
+
+**GPU inference**
+
+```bash
+python serving_bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --enforce-eager \
+    --num-requests 20 --seed 33 --warmup-requests 10 \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill \
+    --request-rate 8 --record-steps --json-output /tmp/nanovllm-serving-gpu.json
+```
+
+For Qwen3-14B on eight GPUs, set `--tensor-parallel-size 8` in either GPU command.
+See the [experiment guide](docs/en/experiments.md) for sweeps and policy comparisons.
 
 ## Documentation
 
