@@ -1,12 +1,48 @@
 """Stateless, per-step inputs sent from rank 0 to tensor-parallel workers."""
 from __future__ import annotations
 
+import os
 import pickle
+import select
+from io import BufferedReader
+from math import ceil
 from multiprocessing.connection import Connection
+from time import monotonic
 from typing import NamedTuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from nanovllm.engine.sequence import Sequence
+
+
+class BatchPreparationError(RuntimeError):
+    """This batch has not been sent to any rank or run locally."""
+
+
+class BatchWriter:
+    """Bound the entire write to one worker's POSIX pipe, including partial writes."""
+
+    def __init__(self, pipe: Connection, timeout: float):
+        self.pipe = pipe
+        self.timeout = timeout
+        os.set_blocking(pipe.fileno(), False)
+        self._poll = select.poll()
+        self._poll.register(pipe.fileno(), select.POLLOUT)
+
+    def send_bytes(self, payload: bytes):
+        fd = self.pipe.fileno()
+        deadline = monotonic() + self.timeout
+        data = payload
+        while data:
+            try:
+                written = os.write(fd, data)
+                if written == len(data):
+                    return
+                data = memoryview(data)[written:]
+            except BlockingIOError:
+                pass
+            remaining = deadline - monotonic()
+            if remaining <= 0 or not self._poll.poll(ceil(remaining * 1000)):
+                raise TimeoutError
 
 
 class StepRow(NamedTuple):
@@ -38,24 +74,33 @@ class StepBatch(NamedTuple):
         return cls(rows, sample_indices, decode_only)
 
 
-def send_batch(connections: list[Connection], batch: StepBatch | None):
-    """Each pipe frames one whole step. None terminates the worker."""
+def send_batch(connections: list[Connection | BatchWriter], batch: StepBatch | None):
+    """Serialize once. Worker pipes have a write deadline even during shutdown."""
     if not connections:
         return
-    payload = pickle.dumps(batch, protocol=pickle.HIGHEST_PROTOCOL)
-    for connection in connections:
+    try:
+        payload = pickle.dumps(batch, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception as exc:
+        raise BatchPreparationError(str(exc)) from exc
+    for rank, connection in enumerate(connections, start=1):
         try:
             connection.send_bytes(payload)
-        except BrokenPipeError:
+        except TimeoutError as exc:
+            if batch is not None:
+                raise TimeoutError(f"Timed out sending batch to TP rank {rank}") from exc
+        except OSError:
             # On shutdown, still notify surviving workers before NCCL teardown.
             if batch is not None:
                 raise
 
 
-def receive_batch(connection: Connection) -> StepBatch | None:
+def receive_batch(connection: Connection | BufferedReader) -> StepBatch | None:
     try:
-        payload = connection.recv_bytes()
+        # A persistent buffered stream retains bytes prefetched from the next
+        # pickle. Each load consumes exactly one object, regardless of its size.
+        if isinstance(connection, BufferedReader):
+            return pickle.load(connection)
+        return pickle.loads(connection.recv_bytes())
     except EOFError:
         # The parent exited without an explicit shutdown message.
         return None
-    return pickle.loads(payload)

@@ -1,9 +1,12 @@
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
+else:
+    # Keep runtime annotations resolvable without importing transformers for CPU-only use.
+    PretrainedConfig = Any
 
 
 @dataclass

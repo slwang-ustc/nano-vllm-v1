@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from multiprocessing.connection import Connection
-from typing import TYPE_CHECKING
+from io import BufferedReader
+from typing import Callable, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 
-from nanovllm.engine.ipc import StepBatch, StepRow, receive_batch, send_batch
+from nanovllm.engine.ipc import BatchPreparationError, BatchWriter, StepBatch, StepRow, receive_batch, send_batch
 from nanovllm.utils.context import set_context, get_context, reset_context
 
 if TYPE_CHECKING:
@@ -22,7 +22,8 @@ def _to_cuda(values, dtype=torch.int32):
 
 class ModelRunner:
 
-    def __init__(self, config: Config, rank: int, connection: Connection | list[Connection]):
+    def __init__(self, config: Config, rank: int, connection: BufferedReader | list[BatchWriter], *,
+                 on_phase: Callable[[str], None] = lambda phase: None):
         from nanovllm.layers.sampler import Sampler
         from nanovllm.models.qwen3 import Qwen3ForCausalLM
         from nanovllm.utils.loader import load_model
@@ -39,25 +40,24 @@ class ModelRunner:
             if rank:
                 resources.callback(connection.close)
             torch.cuda.set_device(rank)
+            on_phase("device")
             dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
             # Only destroy a group we successfully created, even on partial startup.
             resources.callback(dist.destroy_process_group)
             with ExitStack() as defaults:
                 defaults.callback(torch.set_default_dtype, torch.get_default_dtype())
-                defaults.callback(torch.set_default_device, torch.get_default_device())
                 torch.set_default_dtype(hf_config.torch_dtype)
-                torch.set_default_device("cuda")
+                defaults.enter_context(torch.device("cuda"))
                 self.model = Qwen3ForCausalLM(hf_config)
                 load_model(self.model, config.model)
                 self.sampler = Sampler()
+                on_phase("model")
                 self.warmup_model()
-                self.allocate_kv_cache()
+                self.allocate_kv_cache(on_phase)
+                on_phase("cache")
                 if not self.enforce_eager:
                     self.capture_cudagraph()
             self._resources = resources.pop_all()
-
-        if rank:
-            self.loop()
 
     def exit(self):
         try:
@@ -83,9 +83,13 @@ class ModelRunner:
             return
         if method_name != "run" or not seqs:
             raise ValueError("Expected run with a nonempty batch, or exit")
-        batch = StepBatch.from_sequences(seqs)
+        try:
+            batch = StepBatch.from_sequences(seqs)
+            temperatures = [seqs[i].temperature for i in batch.sample_indices]
+        except Exception as exc:
+            raise BatchPreparationError(str(exc)) from exc
         send_batch(self.connection, batch)
-        return self.run(batch, [seqs[i].temperature for i in batch.sample_indices])
+        return self.run(batch, temperatures)
 
     def warmup_model(self):
         torch.cuda.empty_cache()
@@ -98,7 +102,7 @@ class ModelRunner:
         self.run(StepBatch(rows, list(range(count)), False), [1.0] * count)
         torch.cuda.empty_cache()
 
-    def allocate_kv_cache(self):
+    def allocate_kv_cache(self, on_phase: Callable[[str], None] = lambda phase: None):
         config = self.config
         hf_config = config.hf_config
         free, total = torch.cuda.mem_get_info()
@@ -112,6 +116,7 @@ class ModelRunner:
         if self.world_size > 1:
             # Physical block IDs are shared across ranks, including the smallest cache.
             limit = torch.tensor(blocks, dtype=torch.int64, device="cuda")
+            on_phase("profile")
             dist.all_reduce(limit, op=dist.ReduceOp.MIN)
             blocks = limit.item()
         if blocks <= 0:

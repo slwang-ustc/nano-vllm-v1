@@ -89,6 +89,21 @@ class RunnerPipeTests(unittest.TestCase):
         live.send_bytes.assert_called_once()
         self.assertIsNone(pickle.loads(live.send_bytes.call_args.args[0]))
 
+    def test_serialization_error_is_distinct_from_partial_delivery(self):
+        from nanovllm.engine.ipc import BatchPreparationError
+
+        first, second = Mock(), Mock()
+        batch = StepBatch([], [], False)
+        with patch("nanovllm.engine.ipc.pickle.dumps", side_effect=ValueError("encoding failed")):
+            with self.assertRaisesRegex(BatchPreparationError, "encoding failed"):
+                send_batch([first, second], batch)
+        first.send_bytes.assert_not_called()
+        second.send_bytes.assert_not_called()
+        second.send_bytes.side_effect = BrokenPipeError
+        with self.assertRaises(BrokenPipeError):
+            send_batch([first, second], batch)
+        first.send_bytes.assert_called_once()
+
 
 class RunnerExecutionTests(unittest.TestCase):
     """Run the real input preparation and dispatch with CPU tensors and a fake model."""
@@ -138,6 +153,16 @@ class RunnerExecutionTests(unittest.TestCase):
         self.runner.sampler.assert_not_called()
         self.assertEqual(self.contexts[0].slot_mapping.tolist(), list(range(1024, 1152)))
         self.assertIsNone(self.module.get_context().slot_mapping)
+
+    def test_malformed_step_is_rejected_before_dispatch(self):
+        from nanovllm.engine.ipc import BatchPreparationError
+
+        writer = Mock()
+        self.runner.connection = [writer]
+        with self.assertRaisesRegex(BatchPreparationError, "Invalid token range"):
+            self.runner.call("run", [Sequence([5])])
+        self.runner.model.assert_not_called()
+        writer.send_bytes.assert_not_called()
 
     def test_mixed_batch_selects_matching_temperature_and_indices(self):
         chunk = Sequence(list(range(300)))
@@ -211,8 +236,10 @@ class RunnerExecutionTests(unittest.TestCase):
         runner.model.modules.return_value = []
         stats = {"allocated_bytes.all.peak": 0, "allocated_bytes.all.current": 0}
         local_limit = torch.tensor(8)
+        phases = []
 
         def reduce_min(tensor, op):
+            self.assertEqual(phases, ["profile"])
             self.assertEqual(op, self.module.dist.ReduceOp.MIN)
             tensor.fill_(3)
 
@@ -220,7 +247,7 @@ class RunnerExecutionTests(unittest.TestCase):
              patch.object(torch.cuda, "memory_stats", return_value=stats), \
              patch.object(torch, "tensor", return_value=local_limit) as make_limit, \
              patch.object(self.module.dist, "all_reduce", side_effect=reduce_min):
-            runner.allocate_kv_cache()
+            runner.allocate_kv_cache(phases.append)
         self.assertEqual(make_limit.call_args.args[0], 8)
         self.assertEqual(runner.config.num_kvcache_blocks, 3)
         self.assertEqual(runner.kv_cache.shape[2], 3)
@@ -241,7 +268,7 @@ class RunnerLifecycleTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.torch = stack.enter_context(patch.object(model_runner, "torch"))
         self.dist = stack.enter_context(patch.object(model_runner, "dist"))
-        self.torch.get_default_device.return_value = "meta"
+        self.torch.get_default_device.side_effect = AttributeError("cleared default device")
         self.torch.get_default_dtype.return_value = "float64"
         self.load = Mock()
         stack.enter_context(patch.dict("sys.modules", {
@@ -263,10 +290,23 @@ class RunnerLifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "startup failed"):
                     self.runner(self.config, 1, reader)
                 stage.side_effect = None
-                self.torch.set_default_device.assert_has_calls([call("cuda"), call("meta")])
+                self.torch.get_default_device.assert_not_called()
+                self.torch.set_default_device.assert_not_called()
+                self.torch.device.assert_called_once_with("cuda")
+                self.torch.device.return_value.__exit__.assert_called_once()
                 self.torch.set_default_dtype.assert_has_calls([call("bfloat16"), call("float64")])
                 self.dist.destroy_process_group.assert_called_once_with()
                 reader.close.assert_called_once_with()
+
+    def test_phase_notifications_precede_collectives(self):
+        timeline = []
+        self.dist.init_process_group.side_effect = lambda *a, **kw: timeline.append("init")
+        self.warm.side_effect = lambda: timeline.append("warmup")
+        self.capture.side_effect = lambda: timeline.append("capture")
+        runner = self.runner(self.config, 0, [], on_phase=timeline.append)
+        self.assertEqual(timeline, ["device", "init", "model", "warmup", "cache", "capture"])
+        runner.graphs, runner.graph_pool = {}, None
+        runner.call("exit")
 
     def test_failed_group_initialization_leaves_existing_group_alone(self):
         self.dist.init_process_group.side_effect = RuntimeError("cannot create group")

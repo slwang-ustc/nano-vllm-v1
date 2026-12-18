@@ -27,6 +27,8 @@ class _Request:
             "prompt_tokens": seq.num_prompt_tokens,
             "output_tokens": seq.num_completion_tokens,
             "cached_tokens": seq.cached_prompt_tokens,
+            "intra_batch_tokens": seq.intra_batch_tokens,
+            "inter_batch_tokens": seq.cached_prompt_tokens - seq.intra_batch_tokens,
             "preemptions": seq.preemptions,
             "queue_ms": (self.scheduled - self.arrival) * 1000,
             "prefill_ms": (self.first - self.scheduled) * 1000,
@@ -49,7 +51,7 @@ class EngineMetrics:
         self.start = now
         self.pending: dict[int, _Request] = {}
         self.completed: list[dict] = []
-        self.accepted = self.finished = self.inputs = self.outputs = 0
+        self.accepted = self.finished = self.cancelled = self.inputs = self.outputs = 0
         self.prefill = self.decode = self.steps = self.batch_sum = 0
         self.peak_waiting = self.peak_running = self.peak_batch = self.peak_blocks = 0
         self.last_step = {}
@@ -59,6 +61,14 @@ class EngineMetrics:
         self.peak_waiting = max(self.peak_waiting, waiting)
         if self.detailed:
             self.pending[seq.seq_id] = _Request(arrival)
+
+    def cancel(self, request_id: int):
+        self.pending.pop(request_id, None)
+        self.cancelled += 1
+
+    def cancel_pending(self):
+        self.pending.clear()
+        self.cancelled = self.accepted - self.finished
 
     def scheduled(self, scheduler, seqs: list[Sequence], now: float):
         self.steps += 1
@@ -104,6 +114,7 @@ class EngineMetrics:
         return {
             "elapsed_s": elapsed,
             "accepted_requests": self.accepted,
+            "cancelled_requests": self.cancelled,
             "completed_requests": self.finished,
             "prompt_tokens": self.inputs,
             "output_tokens": self.outputs,

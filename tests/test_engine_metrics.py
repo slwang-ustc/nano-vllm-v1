@@ -110,26 +110,22 @@ class EngineMetricsTests(unittest.TestCase):
         torch.cuda.device_count.return_value = 1
         with patch.dict("sys.modules", {"torch": torch, "transformers": transformers,
                                        "nanovllm.engine.model_runner": runner}), \
-                patch("nanovllm.engine.llm_engine.get_context") as get_context:
+                patch("nanovllm.engine.llm_engine.WorkerGroup") as group:
             with self.assertRaisesRegex(ValueError, "visible GPUs"):
                 LLM(".", tensor_parallel_size=2)
-            get_context.assert_not_called()
+            group.assert_not_called()
             runner.ModelRunner.assert_not_called()
 
             torch.cuda.device_count.return_value = 2
-            ctx = get_context.return_value
-            reader, writer = Mock(), Mock()
-            ctx.Pipe.return_value = (reader, writer)
-            worker = ctx.Process.return_value
-            worker.is_alive.return_value = False
+            workers = group.return_value
             with patch("nanovllm.engine.llm_engine.Scheduler", side_effect=RuntimeError("bad config")):
                 with self.assertRaisesRegex(RuntimeError, "bad config"):
                     LLM(".", tensor_parallel_size=2)
-            reader.close.assert_called_once()
-            writer.close.assert_called_once()
-            runner.ModelRunner.return_value.call.assert_called_once_with("exit")
-            worker.join.assert_called_once()
-            worker.close.assert_called_once()
+            workers.start.assert_called_once()
+            self.assertEqual(workers.start.call_args.args[0].tensor_parallel_size, 2)
+            self.assertIs(workers.start.call_args.args[1], runner.ModelRunner)
+            workers.start.return_value.call.assert_called_once_with("exit")
+            workers.close.assert_called_once()
 
     def test_preemptions_do_not_restart_latency_or_double_count(self):
         engine = self.engine(chunked_prefill=True, num_kvcache_blocks=2, max_num_seqs=2)

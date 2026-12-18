@@ -2,17 +2,22 @@ import atexit
 from copy import copy
 from dataclasses import fields
 from math import isfinite
-from multiprocessing import get_context
 from time import perf_counter
 
 from nanovllm.config import Config
+from nanovllm.engine.ipc import BatchPreparationError
 from nanovllm.engine.metrics import EngineMetrics
-from nanovllm.engine.scheduler import Scheduler
+from nanovllm.engine.scheduler import PromptBudgetError, Scheduler
 from nanovllm.engine.sequence import Sequence
+from nanovllm.engine.workers import WorkerGroup
 from nanovllm.sampling_params import SamplingParams
 
 
 class LLMEngine:
+    # Only device-backed engines have workers, even at TP=1.
+    _workers = None
+    _failure = None
+
     def __init__(self, model, **kwargs):
         if model is None:
             raise ValueError("Use LLM.simulated() for CPU-only scheduling")
@@ -27,27 +32,15 @@ class LLMEngine:
             raise ValueError(f"TP={config.tensor_parallel_size} requires more than {visible} visible GPUs")
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
-        self.ps = []
-        self._senders = []
-        self.model_runner = None
-        ctx = get_context("spawn")
+        self._workers = WorkerGroup()
+        self.model_runner = self._workers.start(config, ModelRunner)
         try:
-            for rank in range(1, config.tensor_parallel_size):
-                reader, writer = ctx.Pipe(duplex=False)
-                self._senders.append(writer)
-                process = ctx.Process(target=ModelRunner, args=(config, rank, reader))
-                try:
-                    process.start()
-                finally:
-                    reader.close()
-                self.ps.append(process)
-            self.model_runner = ModelRunner(config, 0, self._senders)
             self._init_scheduler(config, perf_counter)
-        except BaseException:
-            if self.model_runner is not None:
+        except BaseException as error:
+            try:
                 self.exit()
-            else:
-                self._close_workers(terminate=True)
+            except Exception as cleanup_error:
+                raise error from cleanup_error
             raise
         atexit.register(self.exit)
 
@@ -56,6 +49,8 @@ class LLMEngine:
         self._scheduler_config = config
         self._clock = clock
         self._metrics = EngineMetrics(config.enable_metrics, clock())
+        self._retry_batch = None
+        self._recovering = False
 
     @classmethod
     def simulated(cls, *, clock, advance, **settings):
@@ -65,37 +60,57 @@ class LLMEngine:
         config = Config(None, **settings)
         engine = cls.__new__(cls)
         engine.tokenizer = None
-        engine.ps = []
-        engine._senders = []
         engine.model_runner = _SimulatedRunner(advance)
         engine._init_scheduler(config, clock)
         return engine
 
-    def _close_workers(self, *, terminate=False):
-        for sender in self._senders:
-            sender.close()
-        for worker in self.ps:
-            if not terminate:
-                worker.join(timeout=10)
-            if worker.is_alive():
-                worker.terminate()
-                worker.join(timeout=5)
-                if worker.is_alive():
-                    worker.kill()
-                    worker.join()
-            worker.close()
-        self.ps.clear()
-        self._senders.clear()
+    def _check_open(self):
+        if self._failure is not None:
+            raise RuntimeError(f"Engine failed and must be recreated. Cause: {self._failure}")
+        if self.model_runner is None:
+            raise RuntimeError("Engine has been closed")
+
+    def _check_submission(self):
+        self._check_open()
+        # An interrupted generate() may have queued work beyond the failed
+        # step. A new call must never take ownership of its remaining outputs.
+        if self._recovering and not self.is_finished():
+            raise RuntimeError("Drain interrupted requests with step() before submitting new work, or exit()")
+        self._recovering = False
 
     def exit(self):
         if self.model_runner is None:
             return
         atexit.unregister(self.exit)
+        runner, self.model_runner = self.model_runner, None
         try:
-            self.model_runner.call("exit")
+            if self._failure is not None and self._workers is not None:
+                # A partial dispatch may have stranded peers inside a collective.
+                # Never send another batch or shutdown message down those pipes.
+                try:
+                    self._workers.close(terminate=True)
+                finally:
+                    runner.exit()
+            else:
+                try:
+                    runner.call("exit")
+                finally:
+                    if self._workers is not None:
+                        self._workers.close()
         finally:
-            self.model_runner = None
-            self._close_workers()
+            self._retry_batch = None
+            if hasattr(self, "scheduler"):
+                self.scheduler.abort()
+            if hasattr(self, "_metrics"):
+                self._metrics.cancel_pending()
+
+    def _fail(self, error):
+        self._failure = f"{type(error).__name__}: {error}"
+        try:
+            self.exit()
+        except Exception as cleanup_error:
+            # Preserve the execution error even if CUDA teardown fails too.
+            self._failure += f" (cleanup failed: {cleanup_error})"
 
     def _sequence(self, prompt, sampling_params):
         if isinstance(prompt, str):
@@ -107,6 +122,7 @@ class LLMEngine:
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams,
                     *, arrival_time: float | None = None) -> int:
         """arrival_time, when supplied, is a timestamp on the engine's monotonic clock."""
+        self._check_submission()
         now = self._clock()
         if arrival_time is not None and (not isfinite(arrival_time) or arrival_time > now):
             raise ValueError("arrival_time must be finite and no later than the current time")
@@ -116,12 +132,40 @@ class LLMEngine:
         return seq.seq_id
 
     def step(self):
-        started = self._clock()
-        seqs = self.scheduler.schedule()
-        self._metrics.scheduled(self.scheduler, seqs, started)
-        token_ids, indices = self.model_runner.call("run", seqs)
-        self.scheduler.postprocess(seqs, token_ids, indices)
-        self._metrics.processed(seqs, indices, self._clock())
+        self._check_open()
+        if self._retry_batch is None:
+            started = self._clock()
+            try:
+                seqs = self.scheduler.schedule()
+            except PromptBudgetError as error:
+                self._metrics.cancel(error.request_id)
+                raise
+            except BaseException as error:
+                self._fail(error)
+                raise
+            if not seqs:
+                return [], 0
+        else:
+            seqs, started = self._retry_batch
+        try:
+            token_ids, indices = self.model_runner.call("run", seqs)
+        except BaseException as error:
+            if isinstance(error, BatchPreparationError) or (self._workers is None and isinstance(error, Exception)):
+                # No device or worker has seen this batch. Keep the exact writer/
+                # reader ordering and reservations for the next step().
+                self._retry_batch = seqs, started
+                self._recovering = True
+            else:
+                self._fail(error)
+            raise
+        self._retry_batch = None
+        try:
+            self._metrics.scheduled(self.scheduler, seqs, started)
+            self.scheduler.postprocess(seqs, token_ids, indices)
+            self._metrics.processed(seqs, indices, self._clock())
+        except BaseException as error:
+            self._fail(error)
+            raise
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, sum(len(seq) for seq in seqs if seq.is_finished)
 
@@ -166,34 +210,48 @@ class LLMEngine:
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
     ) -> list[dict]:
+        self._check_submission()
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
         if len(prompts) != len(sampling_params):
             raise ValueError("Expected one SamplingParams per prompt")
         seqs = [self._sequence(prompt, sp) for prompt, sp in zip(prompts, sampling_params)]
-        arrived = self._clock()
-        self.scheduler.add_batch(seqs)
-        for seq in seqs:
-            self._metrics.add(seq, arrived, len(self.scheduler.waiting))
-        del seqs
         if use_tqdm:
             from tqdm.auto import tqdm
             pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True)
-        outputs = {}
-        num_total_tokens = 0
-        t = perf_counter()
-        while not self.is_finished():
-            output, num_step_tokens = self.step()
-            num_total_tokens += num_step_tokens
-            if use_tqdm:
-                total_throughput = num_total_tokens / (perf_counter() - t)
-                pbar.set_postfix({"total_throughput": f"{int(total_throughput)}tok/s"})
-            for seq_id, token_ids in output:
-                outputs[seq_id] = token_ids
+        submitted = set()
+        try:
+            arrived = self._clock()
+            self.scheduler.add_batch(seqs)
+            for seq in seqs:
+                submitted.add(seq.seq_id)
+                self._metrics.add(seq, arrived, len(self.scheduler.waiting))
+            del seqs
+            outputs = {}
+            num_total_tokens = 0
+            t = perf_counter()
+            while not self.is_finished():
+                output, num_step_tokens = self.step()
+                num_total_tokens += num_step_tokens
                 if use_tqdm:
-                    pbar.update(1)
-        if use_tqdm:
-            pbar.close()
+                    total_throughput = num_total_tokens / (perf_counter() - t)
+                    pbar.set_postfix({"total_throughput": f"{int(total_throughput)}tok/s"})
+                for seq_id, token_ids in output:
+                    outputs[seq_id] = token_ids
+                    if use_tqdm:
+                        pbar.update(1)
+        except PromptBudgetError:
+            # No running requests at a late rejection. Discard only unstarted
+            # prompts owned by this generate() call, preserving other submitters.
+            if submitted:
+                for request_id in self.scheduler.cancel_waiting(submitted):
+                    self._metrics.cancel(request_id)
+            raise
+        finally:
+            if submitted and not self.is_finished():
+                self._recovering = True
+            if use_tqdm:
+                pbar.close()
         return [
             {"text": self.tokenizer.decode(outputs[sid]) if self.tokenizer else "", "token_ids": outputs[sid]}
             for sid in sorted(outputs)
