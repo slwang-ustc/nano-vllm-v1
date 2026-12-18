@@ -1,4 +1,5 @@
 """Reproducible token workloads independent of engine state and scheduling order."""
+from argparse import BooleanOptionalAction
 from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
@@ -19,6 +20,8 @@ class Request:
 
 
 def add_length_args(parser):
+    parser.add_argument("--legacy-workload", action=BooleanOptionalAction, default=False,
+                        help="Replay 357860a measured inputs and arrivals (offline uniform or online fixed).")
     for side in ("input", "output"):
         parser.add_argument(f"--random-{side}-len", type=int, default=None,
                             help=f"Fixed {side} token count (default 128).")
@@ -78,6 +81,13 @@ def _bounds(args, side):
 def validate_lengths(args):
     """Validate one scalar experiment after sweep expansion. Normalize only length defaults."""
     inputs, outputs = _bounds(args, "input"), _bounds(args, "output")
+    if getattr(args, "legacy_workload", False):
+        expected = "uniform" if args.offline else "fixed"
+        if (args.length_mix is not None or args.shared_prefix_len
+                or (args.input_len_distribution, args.output_len_distribution) != (expected, expected)):
+            raise ValueError(f"--legacy-workload needs {expected} lengths and no mix or shared prefix")
+        if not args.offline and args.seed + getattr(args, "repeat", 1) > 2**32:
+            raise ValueError("Legacy online workload seeds must fit in 32 bits")
     if args.length_mix is not None:
         pairs = _parse_mix(args.length_mix)
         shortest = min(n for n, _ in pairs)
@@ -128,23 +138,50 @@ def _prompts(lengths, shared, seed):
 
 
 def make_prompts(count, length, shared, seed):
-    """Preserve the original fixed-length benchmark's token stream."""
+    """Generate the fixed-length token stream without consuming warmup draws."""
     return list(_prompts(repeat(length, count), shared, seed))
+
+
+def _legacy_workload(args):
+    """Reproduce the measured random streams of 357860a without mutating global RNGs."""
+    rng = Random(args.seed)
+    count = args.num_requests
+    if args.offline:
+        # Original bench.py drew length immediately before each prompt, then all output lengths.
+        prompts = [[rng.randint(0, 10000) for _ in range(rng.randint(args.min_input_len, args.max_input_len))]
+                   for _ in range(count)]
+        return [Request(tokens, rng.randint(args.min_output_len, args.max_output_len), 0.0, "uniform")
+                for tokens in prompts]
+
+    # Original serving_bench.py generated exactly 50 prompts before measurement.
+    # Reproduce that RNG offset independently of the new optional request warmup.
+    for _ in range(50 * args.random_input_len):
+        rng.randint(0, 10000)
+    prompts = ([rng.randint(0, 10000) for _ in range(args.random_input_len)] for _ in range(count))
+    arrivals = _arrivals(count, args.request_rate, np.random.RandomState(args.seed))
+    return [Request(tokens, args.random_output_len, t, f"{args.random_input_len}:{args.random_output_len}")
+            for tokens, t in zip(prompts, arrivals, strict=True)]
+
+
+def _arrivals(count, rate, rng):
+    if rate in (0, math.inf):
+        return [0.0] * count
+    arrivals = np.cumsum(rng.exponential(1 / rate, count)).tolist()
+    if arrivals and not math.isfinite(arrivals[-1]):
+        raise ValueError("Arrival times must be finite. Increase --request-rate.")
+    return arrivals
 
 
 def build_workload(args, *, warmup=False) -> list[Request]:
     """Use validated scalar args and the effective repetition seed. List order is the request index."""
+    if getattr(args, "legacy_workload", False) and not warmup:
+        return _legacy_workload(args)
     count = args.warmup_requests if warmup else args.num_requests
     seed = f"warmup/{args.seed}" if warmup else args.seed
     lengths = _lengths(args, count, seed)
     prompts = _prompts((n for n, _ in lengths), 0 if warmup else args.shared_prefix_len, seed)
     uniform = "uniform" in (args.input_len_distribution, args.output_len_distribution)
-    arrivals = [0.0] * count
-    if not warmup and args.request_rate not in (0, math.inf):
-        rng = np.random.default_rng(seed)
-        arrivals = np.cumsum(rng.exponential(1 / args.request_rate, count)).tolist()
-        if arrivals and not math.isfinite(arrivals[-1]):
-            raise ValueError("Arrival times must be finite. Increase --request-rate.")
+    arrivals = [0.0] * count if warmup else _arrivals(count, args.request_rate, np.random.default_rng(seed))
     return [Request(tokens, m, t, "uniform" if uniform else f"{n}:{m}")
             for tokens, (n, m), t in zip(prompts, lengths, arrivals, strict=True)]
 

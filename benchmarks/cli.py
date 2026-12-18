@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import sys
 
+from .metrics import protect_input_config
 from .workload import add_length_args, validate_lengths
 
 # Scalar defaults are installed after resolving CLI vs file vs list options.
@@ -50,7 +51,8 @@ def _parser(offline):
     parser.add_argument("--slo-tpot-ms", type=float)
     parser.add_argument("--slo-e2e-ms", "--slo-latency-ms", type=float)
     parser.add_argument("--gpu-monitor-interval", type=float, default=0, help="Seconds between GPU probes (0 disables).")
-    parser.add_argument("--json-output", help="Single report or dry-run plan JSON path.")
+    parser.add_argument("--json-output", help="New single report path. For a dry run, pass explicitly to save a plan.")
+    parser.add_argument("--overwrite", action="store_true", help="Allow replacing the selected JSON output (CLI only).")
     matrix = parser.add_argument_group("parameter sweeps and scheduling comparisons")
     matrix.add_argument("--ablation", choices=["scheduling"], help="Static, adaptive, dynamic and both, all with chunking.")
     for key, (kind, _) in AXES.items():
@@ -87,12 +89,13 @@ def _from_file(parser, path, argv):
     if not isinstance(data, dict):
         raise ValueError("Expected an object of command-line options")
     actions = parser._option_string_actions
+    cli_only = {"config", "help", "resume", "dry_run", "overwrite"}
     explicit = {actions[k].dest for x in argv if (k := x.split("=", 1)[0]) in actions}
     tokens, seen = [], set()
     for key, value in data.items():
         flag = "--" + str(key).replace("_", "-")
         action = actions.get(flag)
-        if action is None or action.dest in ("config", "help", "resume", "dry_run") or flag.startswith("--no-"):
+        if action is None or action.dest in cli_only or flag.startswith("--no-"):
             raise ValueError(f"Unknown or CLI-only configuration key: {key}")
         dest = action.dest
         if dest in seen:
@@ -164,12 +167,30 @@ def points(args):
         yield case
 
 
+def _validate_output(args):
+    if not args.json_output:
+        if args.overwrite:
+            raise ValueError("--overwrite requires --json-output")
+        return
+    target = Path(args.json_output)
+    protect_input_config(target, args.config)
+    if target.is_dir():
+        raise ValueError(f"Expected an output file, got a directory: {target}")
+    if (target.exists() or target.is_symlink()) and not args.overwrite:
+        raise ValueError(f"Output already exists: {target}. Choose a new path or use --overwrite.")
+
+
 def parse_args(argv=None, *, offline=False):
     raw = list(sys.argv[1:] if argv is None else argv)
     parser = _parser(offline)
     preliminary = parser.parse_args(raw)
     try:
         args = parser.parse_args(_from_file(parser, preliminary.config, raw) + raw) if preliminary.config else preliminary
+        if args.dry_run:
+            # A config's json_output belongs to measurements. Only an explicit
+            # command-line path opts in to writing a preview.
+            args.json_output = preliminary.json_output
+        _validate_output(args)
         args.sweep = {}
         for name, (_, default) in AXES.items():
             values = vars(args).pop(name + "_list", None)
@@ -219,13 +240,14 @@ def main(argv=None, *, offline=False):
         plan = make_plan(args)
         show_plan(plan)
         if args.json_output:
-            write_report(args.json_output, plan)
+            write_report(args.json_output, plan, overwrite=args.overwrite, config=args.config)
     elif args.matrix:
         result = run_matrix(args, make_plan(args))
-        if result["failed_runs"] or any(g["fingerprint_mismatches"] for g in result["groups"]):
+        if result["failed_runs"] or any(g["fingerprint_mismatches"] or g["resource_mismatches"]
+                                        or g["mixed_resources"] for g in result["groups"]):
             raise SystemExit(1)
     else:
         result = benchmark(args)
         print_report(result)
         if args.json_output:
-            write_report(args.json_output, result)
+            write_report(args.json_output, result, overwrite=args.overwrite, config=args.config)

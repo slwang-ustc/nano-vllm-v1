@@ -19,6 +19,7 @@ def request(profile, ttft, gaps):
 
 def trial(policy, repeat, **kwargs):
     return dict({"point": 0, "repeat": repeat, "seed": 100 + repeat, "mode": "simulation",
+                 "environment_id": "simulation", "kv_blocks_total": 32, "effective_max_model_len": 4096,
                  "run_id": f"{policy}-{repeat}", "policy": policy, "status": "ok",
                  "workload_fingerprint": f"workload-{repeat}"}, **kwargs)
 
@@ -38,7 +39,9 @@ class MetricsTests(unittest.TestCase):
         for key in ("requests_per_s", "output_tokens_per_s", "total_tokens_per_s", "goodput_rps"):
             self.assertEqual(sum(s[key] for s in profiles.values()), total[key])
 
-        system = dict(cache=dict(token_hit_rate=0.25, request_hit_rate=0.5),
+        system = dict(cache=dict(token_hit_rate=0.25, request_hit_rate=0.5, cached_tokens=2,
+                                 intra_batch_tokens=1, inter_batch_tokens=1),
+                      environment_id="simulation", kv_blocks_total=32, effective_max_model_len=4096,
                       peak_kv_usage=0.75, peak_running=2, peak_waiting=3, preemptions=0, steps=4, mean_batch_size=1.5)
         result = dict(mode="simulation", summary=total, system=system, profiles=profiles,
                       requests=rows, step_trace=[{}], gpu_samples=[], warmup=dict(requests=1, elapsed_s=1))
@@ -47,6 +50,7 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(values["ttft_p95_ms"], total["ttft_ms"]["p95"])
         self.assertEqual(values["output_tokens_per_s"], 1.25)
         self.assertEqual(values["token_hit_rate"], 0.25)
+        self.assertEqual(values["intra_batch_tokens"] + values["inter_batch_tokens"], values["cached_tokens"])
         stream = StringIO()
         with redirect_stdout(stream):
             print_report(result)
@@ -65,6 +69,20 @@ class MetricsTests(unittest.TestCase):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_mixed_runtime_repeats_never_create_aggregates(self):
+        rows = [trial("static", 1, requests_per_s=10), trial("static", 2, requests_per_s=10),
+                trial("both", 1, requests_per_s=20), trial("both", 2, requests_per_s=5, environment_id="other")]
+        base, candidate = summarize_runs(rows)
+        self.assertFalse(base["mixed_resources"])
+        self.assertEqual(base["requests_per_s_median"], 10)
+        self.assertTrue(candidate["mixed_resources"])
+        self.assertEqual(candidate["resource_mismatches"], 1)
+        self.assertEqual(candidate["paired_runs"], 0)
+        self.assertIsNone(candidate["requests_per_s_median"])
+        self.assertIsNone(candidate["requests_per_s_delta_pct_median"])
+        with self.assertRaisesRegex(ValueError, "runtime limits"):
+            summarize_runs([trial("single", 1, kv_blocks_total=None)])
+
     def test_pair_before_aggregating_and_keep_direction(self):
         rows = [
             trial("adaptive", 1, output_tokens_per_s=200, ttft_p95_ms=4),

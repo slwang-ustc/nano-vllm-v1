@@ -20,7 +20,9 @@ def summarize(records, elapsed, limits):
     outputs = sum(r["output_tokens"] for r in records)
     passed = None
     if limits:
-        passed = sum(all((key == "tpot_ms" and r["output_tokens"] == 1) or r[key] <= bound
+        # Compare both millisecond values at nanosecond resolution so clock
+        # subtraction noise at an inclusive SLO boundary cannot flip the verdict.
+        passed = sum(all((key == "tpot_ms" and r["output_tokens"] == 1) or round(r[key], 6) <= round(bound, 6)
                          for key, bound in limits.items()) for r in records)
     summary = dict(
         elapsed_s=elapsed, completed_requests=count, prompt_tokens=inputs, output_tokens=outputs,
@@ -72,6 +74,8 @@ def print_report(result):
                   f" {value:>14} {stats['latency_ms']['p95']:>14.3f}")
     cache = system["cache"]
     print(f"Prefix hit rate {cache['token_hit_rate']:.2%} of tokens, {cache['request_hit_rate']:.2%} of requests")
+    print(f"Reused prompt tokens   {cache['intra_batch_tokens']} intra-batch   "
+          f"{cache['inter_batch_tokens']} inter-batch")
     print(f"Peak KV {system['peak_kv_usage']:.2%}   peak running {system['peak_running']}   "
           f"peak waiting {system['peak_waiting']}   preemptions {system['preemptions']}   steps {system['steps']}")
     for index in sorted({row["index"] for row in result["gpu_samples"]}):
@@ -80,9 +84,23 @@ def print_report(result):
               f"peak memory {max(row['memory_used_mib'] for row in samples):.0f} MiB")
 
 
-def write_report(filename, result):
-    """Publish a strict JSON file atomically, keeping prior results on failure."""
+def protect_input_config(path: Path, config):
+    """Reject apparent aliases even when mkdir will make a missing path traversable."""
+    if config is None:
+        return
+    # For missing/../settings.json, stat fails until missing is created.
+    # Resolve first, then compare file identities to cover hard links too.
+    target = path.resolve()
+    if target == Path(config).resolve() or (target.exists() and target.samefile(config)):
+        raise ValueError("The output must not replace the input configuration")
+
+
+def write_report(filename, result, *, overwrite=True, config=None):
+    """Publish JSON atomically. Python callers retain the original replacement
+    default. For --json-output the CLI passes overwrite=False unless --overwrite is set.
+    """
     path = Path(filename)
+    protect_input_config(path, config)
     path.parent.mkdir(parents=True, exist_ok=True)
     output = NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
     temporary = Path(output.name)
@@ -90,6 +108,12 @@ def write_report(filename, result):
         with output:
             json.dump(result, output, allow_nan=False, indent=2)
             output.write("\n")
-        temporary.replace(path)
+        # A link to the input may have appeared since the CLI preflight.
+        protect_input_config(path, config)
+        if overwrite:
+            temporary.replace(path)
+        else:
+            # Atomic create-if-absent even if another run finished since the CLI check.
+            path.hardlink_to(temporary)
     finally:
         temporary.unlink(missing_ok=True)

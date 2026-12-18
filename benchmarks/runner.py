@@ -1,6 +1,10 @@
 """Run isolated serving workloads on a real engine or a CPU scheduling simulation."""
 from contextlib import contextmanager
+from hashlib import sha256
 from math import isfinite
+import os
+import platform
+import sys
 import time
 
 from benchmarks.gpu_monitor import monitor_gpus
@@ -150,6 +154,16 @@ def _warmup(engine, args, clock, wait):
     return dict(requests=args.warmup_requests, elapsed_s=elapsed, cache_reset=True)
 
 
+def _environment_id(args):
+    """Detect changes of host, device selection and model path without a device probe."""
+    if args.simulate:
+        return "simulation"
+    fields = [platform.node(), os.path.realpath(args.model), getattr(sys.modules.get("torch"), "__version__", "")]
+    fields.extend(os.environ.get(name, "<unset>") for name in
+                  ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"))
+    return sha256("\0".join(fields).encode()).hexdigest()
+
+
 def run_workload(engine, args, clock, wait):
     """Run one trial. Model initialization and request warmup are outside the timed window."""
     warmup = _warmup(engine, args, clock, wait)
@@ -164,6 +178,8 @@ def run_workload(engine, args, clock, wait):
         else:
             system, records = measure(engine, clock=clock, wait=wait, trace=trace, **inputs)
 
+    system["effective_max_model_len"] = engine.scheduler.max_model_len
+    system["environment_id"] = _environment_id(args)
     thresholds = {"ttft_ms": args.slo_ttft_ms, "tpot_ms": args.slo_tpot_ms, "latency_ms": args.slo_e2e_ms}
     limits = {key: value for key, value in thresholds.items() if value is not None}
     elapsed = system["elapsed_s"]

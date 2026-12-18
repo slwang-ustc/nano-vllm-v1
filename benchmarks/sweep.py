@@ -21,7 +21,7 @@ POLICIES = ("static", "adaptive", "dynamic", "both")
 HARD_LIMITS = ("model", "tensor_parallel_size", "gpu_memory_utilization", "enforce_eager",
                "max_model_len", "max_num_seqs", "max_num_batched_tokens", "num_kvcache_blocks")
 CONTROLS = {"matrix", "sweep", "config", "repeat", "ablation", "output_dir", "json_output",
-            "continue_on_error", "resume", "dry_run"}
+            "continue_on_error", "resume", "dry_run", "overwrite"}
 
 
 def make_plan(args):
@@ -39,7 +39,8 @@ def make_plan(args):
                                   dynamic_chunked_prefill=policy in ("dynamic", "both"))
                 runs.append(dict(run_id=f"p{point:04d}-r{i+1:03d}-{policy}", point=point, repeat=i+1,
                                  policy=policy, seed=config["seed"], config=config))
-    return dict(version=1, mode="simulation" if args.simulate else "inference", ablation=args.ablation,
+    # Previous plans lack same-step sharing (v1) or runtime compatibility checks (v2).
+    return dict(version=3, mode="simulation" if args.simulate else "inference", ablation=args.ablation,
                 total_runs=len(runs), runs=runs)
 
 
@@ -84,25 +85,32 @@ def _read_success(folder, trial, mode):
     return report
 
 
-def _failed(folder, trial, error):
-    write_report(_file(folder, trial), dict(trial=_identity(trial), config=trial["config"],
-                                            status="failed", error=error))
+def _failed(folder, trial, error, report=None):
+    if report is None:
+        report = dict(trial=_identity(trial), config=trial["config"])
+    # Keep a completed measurement for diagnosis, but never resume or pair it.
+    report.pop("report_sha256", None)
+    report.update(status="failed", error=error)
+    write_report(_file(folder, trial), report)
 
 
 def _execute_group(folder, trials):
     """An error ends this engine's lifetime. The parent can restart with the next trial."""
     trial = trials[0]
+    published = None
     try:
         with engine_session(Namespace(**trial["config"])) as (engine, clock, wait):
             for trial in trials:
+                published = None
                 print(f"Running {trial['run_id']} seed={trial['seed']}", flush=True)
                 report = run_workload(engine, Namespace(**trial["config"]), clock, wait)
                 report.update(trial=_identity(trial), status="ok")
                 report["report_sha256"] = _digest(report)
                 write_report(_file(folder, trial), report)
+                published = report
                 del report
     except Exception as exc:
-        _failed(folder, trial, f"{type(exc).__name__}: {exc}")
+        _failed(folder, trial, f"{type(exc).__name__}: {exc}", published)
 
 
 def _execute_real(folder, trials):
@@ -111,10 +119,13 @@ def _execute_real(folder, trials):
     try:
         worker.join()
         if worker.exitcode:
-            # A signal or fatal error can bypass Python exception handlers.
-            interrupted = next((trial for trial in trials if not _read_success(folder, trial, "inference")),
-                               trials[-1])
-            _failed(folder, interrupted, f"Inference process exited with code {worker.exitcode}")
+            # A crash can interrupt a trial or occur after the last report was
+            # published. Only the latter has a validated measurement to retain.
+            for trial in trials:
+                report = _read_success(folder, trial, "inference")
+                if report is None:
+                    break
+            _failed(folder, trial, f"Inference process exited with code {worker.exitcode}", report)
     finally:
         if worker.is_alive():
             worker.terminate()
@@ -184,6 +195,8 @@ def _print_comparison(result):
               f"  {render(row['output_tokens_per_s_median']):>10}"
               f"  {render(row['output_tokens_per_s_delta_pct_median']):>9}"
               f"  {render(row['ttft_p95_ms_median']):>11}  {render(row['tpot_p95_ms_median']):>12}")
+    if any(row["mixed_resources"] or row["resource_mismatches"] for row in result["groups"]):
+        print("Runtime limits or environment changed. Check runs.csv and rerun in a fresh output directory.")
 
 
 def run_matrix(args, plan):
@@ -194,11 +207,17 @@ def run_matrix(args, plan):
     if args.resume:
         if not manifest.is_file() or json.loads(manifest.read_text(encoding="utf-8")) != plan:
             raise ValueError("Resume requires the same plan.json and effective settings")
+        if args.config:
+            # A resume rewrites summary tables and regenerates invalid trial files.
+            outputs = [folder / name for name in ("summary.json", "summary.csv", "runs.csv", "profiles.csv")]
+            outputs.extend(_file(folder, trial) for trial in plan["runs"])
+            if any(path.exists() and path.samefile(args.config) for path in outputs):
+                raise ValueError("The matrix would replace its input configuration")
     else:
         folder.mkdir(parents=True, exist_ok=True)
         if any(folder.iterdir()):
             raise ValueError(f"Output directory is not empty: {folder}. Use --resume or a new directory.")
-        write_report(manifest, plan)
+        write_report(manifest, plan, overwrite=False)
 
     groups = defaultdict(list)
     completed = {}
