@@ -29,6 +29,7 @@ class Sequence:
         self.num_cached_tokens = 0
         self.num_new_tokens = 0
         self.cached_prompt_tokens = 0
+        self.intra_batch_tokens = 0
         self.preemptions = 0
         self.block_table = []
         self.temperature = sampling_params.temperature

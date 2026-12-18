@@ -1,8 +1,16 @@
 from collections import deque
+from itertools import chain, islice
 
 from nanovllm.config import Config
 from nanovllm.engine.block_manager import BlockManager
 from nanovllm.engine.sequence import Sequence, SequenceStatus
+
+
+class PromptBudgetError(ValueError):
+    def __init__(self, seq: Sequence):
+        self.request_id = seq.seq_id
+        super().__init__(f"Request {seq.seq_id} exceeds max_num_batched_tokens after prefix reuse. "
+                         "Enable chunked_prefill or raise the budget.")
 
 
 class Scheduler:
@@ -19,6 +27,7 @@ class Scheduler:
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self._inflight: tuple[Sequence, ...] = ()
         self.reset_stats()
 
     def is_finished(self):
@@ -30,6 +39,7 @@ class Scheduler:
             raise RuntimeError("Cannot reset scheduler statistics with active requests")
         self._requests = self._hit_requests = 0
         self._prompt_tokens = self._cached_tokens = 0
+        self._intra_batch_tokens = 0
         self.preemptions = self._previous_preemptions = 0
         self.batch_limit = self.max_num_seqs
         if self.adaptive_batching:
@@ -44,6 +54,8 @@ class Scheduler:
             "hit_requests": self._hit_requests,
             "prompt_tokens": self._prompt_tokens,
             "cached_tokens": self._cached_tokens,
+            "intra_batch_tokens": self._intra_batch_tokens,
+            "inter_batch_tokens": self._cached_tokens - self._intra_batch_tokens,
             "token_hit_rate": self._cached_tokens / self._prompt_tokens if self._prompt_tokens else 0.0,
             "request_hit_rate": self._hit_requests / self._requests if self._requests else 0.0,
         }
@@ -53,15 +65,41 @@ class Scheduler:
 
     def add_batch(self, seqs: list[Sequence]):
         # A malformed prompt must not leave earlier requests in the queue.
-        for seq in seqs:
+        for i, seq in enumerate(seqs):
             self._validate(seq)
+            if not self.enable_chunked and len(seq) > self.max_num_batched_tokens:
+                earlier = chain(self.running, self.waiting, islice(seqs, i))
+                if not self._prefix_possible(seq, earlier):
+                    raise PromptBudgetError(seq)
         self.waiting.extend(seqs)
+
+    def cancel_waiting(self, request_ids: set[int]) -> list[int]:
+        cancelled = [seq.seq_id for seq in self.waiting if seq.seq_id in request_ids]
+        self.waiting = deque(seq for seq in self.waiting if seq.seq_id not in request_ids)
+        return cancelled
+
+    def _prefix_possible(self, seq: Sequence, earlier) -> bool:
+        """Reject only impossible cold prompts here. Admission checks actual hits."""
+        size = self.block_manager.block_size
+        excess = len(seq) - self.max_num_batched_tokens
+        blocks = (excess + size - 1) // size
+        if blocks * size >= len(seq):  # The last prompt token still needs a forward pass.
+            return False
+        required = self.block_manager.missing_prefix_tokens(seq, blocks)
+        if not required:
+            return True
+        # A queued prompt or a decode may supply the last required block.
+        # An unknown generated suffix is never counted as a cache hit.
+        for other in earlier:
+            if other.num_prompt_tokens + other.max_tokens - 1 >= required:
+                known = min(len(other), required)
+                if other[:known] == seq[:known]:
+                    return True
+        return False
 
     def _validate(self, seq: Sequence):
         if len(seq) >= self.max_model_len:
             raise ValueError("Prompt must leave room for an output token within max_model_len")
-        if not self.enable_chunked and len(seq) > self.max_num_batched_tokens:
-            raise ValueError("Prompt exceeds max_num_batched_tokens. Enable chunked_prefill or raise the budget.")
         bm = self.block_manager
         seq.block_size = bm.block_size
         # The final sampled token is returned without ever needing its own KV slot.
@@ -80,40 +118,49 @@ class Scheduler:
             self.batch_limit = min(self.max_num_seqs, self.batch_limit + max(1, self.max_num_seqs // 32))
 
     def _schedule_running(self, queue: deque[Sequence], scheduled: list[Sequence], budget: int,
+                          batch_prefixes: dict[int, int],
                           lower_priority: deque[Sequence] | None = None) -> int:
         """Append runnable work in order, reclaiming only unscheduled tails."""
         bm = self.block_manager
         while queue and budget:
             seq = queue[0]
-            while (capacity := bm.append_capacity(seq)) == 0:
+            # Plan the whole token-budget chunk before checking KV capacity, as
+            # in 357860a. Reclaim unscheduled tails, including our own if needed.
+            n = min(len(seq) - seq.num_cached_tokens, budget)
+            while not bm.can_append(seq, n):
                 victims = lower_priority or queue
-                if victims[-1] is seq:
-                    # Earlier scheduled requests hold the remaining blocks.
+                victim = victims.pop()
+                self.preempt(victim)
+                if victim is seq:
                     return budget
-                self.preempt(victims.pop())
-            n = min(len(seq) - seq.num_cached_tokens, budget, capacity)
             seq.num_new_tokens = n
-            bm.may_append(seq)
+            bm.may_append(seq, batch_prefixes)
             scheduled.append(queue.popleft())
             budget -= n
         return budget
 
-    def _admit(self, scheduled: list[Sequence], budget: int) -> int:
+    def _admit(self, scheduled: list[Sequence], budget: int, batch_prefixes: dict[int, int]) -> int:
         bm = self.block_manager
         while self.waiting and budget and len(self.running) < self.batch_limit:
             seq = self.waiting[0]
-            prefix = bm.get_cached_blocks(seq)
+            prefix = bm.get_cached_blocks(seq, batch_prefixes)
             _, idle_tokens, n = bm.get_token_layout(seq, prefix)
-            available = len(bm.free_block_ids) * bm.block_size - idle_tokens
-            # A preempted sequence may now include more tokens than a whole step.
-            if self.enable_chunked or seq.preemptions:
-                n = min(n, budget, available)
-            if n <= 0 or n > budget or n > available:
+            if self.enable_chunked:
+                n = min(n, budget)
+            elif n > self.max_num_batched_tokens and not self.running:
+                # No remaining decode can supply a missing prefix. Recompute
+                # an already accepted history in chunks only to avoid deadlock.
+                if not seq.preemptions:
+                    raise PromptBudgetError(self.waiting.popleft())
+                n = budget
+            if n > budget or not bm.can_allocate(idle_tokens + n):
                 break
             seq.num_new_tokens = n
-            bm.allocate(seq, prefix)
+            intra_batch_tokens = bm.allocate(seq, prefix, batch_prefixes)
             if not seq.preemptions:
                 seq.cached_prompt_tokens = seq.num_cached_tokens
+                seq.intra_batch_tokens = intra_batch_tokens
+                self._intra_batch_tokens += intra_batch_tokens
                 self._requests += 1
                 self._hit_requests += int(seq.cached_prompt_tokens > 0)
                 self._prompt_tokens += seq.num_prompt_tokens
@@ -126,6 +173,8 @@ class Scheduler:
         return budget
 
     def schedule(self) -> list[Sequence]:
+        if self._inflight:
+            raise RuntimeError("Finish the current batch before scheduling another step")
         self._update_batch_limit()
         self._previous_preemptions = self.preemptions
         decode: deque[Sequence] = deque()
@@ -137,33 +186,52 @@ class Scheduler:
                 partial.append(seq)
 
         scheduled: list[Sequence] = []
+        # Only rows already selected for this forward pass can supply new prefixes.
+        # The index expires on return, even when execution or validation fails.
+        batch_prefixes: dict[int, int] = {}
         total = self.max_num_batched_tokens
-        remaining = self._schedule_running(decode, scheduled, total, partial)
+        remaining = self._schedule_running(decode, scheduled, total, batch_prefixes, partial)
         self.last_decode_tokens = total - remaining
         # Scale the remaining budget by its fraction of the original token budget.
         self.prefill_budget = remaining
         if self.dynamic_chunked_prefill and remaining:
             self.prefill_budget = max(1, remaining * remaining // total)
-        budget = self._schedule_running(partial, scheduled, self.prefill_budget)
+        budget = self._schedule_running(partial, scheduled, self.prefill_budget, batch_prefixes)
         self.running.clear()
         self.running.extend(scheduled)
         self.running.extend(decode)
         self.running.extend(partial)
         if self.preemptions == self._previous_preemptions:
-            budget = self._admit(scheduled, budget)
+            budget = self._admit(scheduled, budget, batch_prefixes)
         self.last_prefill_tokens = self.prefill_budget - budget
         if not scheduled and not self.is_finished():
             raise RuntimeError("No schedulable work despite pending requests")
+        self._inflight = tuple(scheduled)
         return scheduled
 
     def preempt(self, seq: Sequence):
+        if seq.num_new_tokens:
+            raise RuntimeError("Cannot preempt a sequence selected for the current step")
         seq.status = SequenceStatus.WAITING
         self.block_manager.deallocate(seq)
         seq.preemptions += 1
         self.preemptions += 1
         self.waiting.appendleft(seq)
 
+    def abort(self):
+        """Discard all logical KV state on engine shutdown, including pending writes."""
+        for seq in chain(self.running, self.waiting):
+            if seq.block_table:
+                self.block_manager.deallocate(seq)
+        self.running.clear()
+        self.waiting.clear()
+        self._inflight = ()
+        self.block_manager.hash_to_block_id.clear()
+
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], seq_need_compute_logits: list[int]):
+        # A consumer cannot finish without the writer of its same-step prefix.
+        if tuple(seqs) != self._inflight:
+            raise ValueError("Expected the complete scheduled batch in its original order")
         expected = [i for i, seq in enumerate(seqs) if seq.num_context_tokens == len(seq)]
         if len(token_ids) != len(expected) or list(seq_need_compute_logits) != expected:
             raise ValueError("Sampled tokens must correspond to the fully computed sequences")
@@ -182,3 +250,4 @@ class Scheduler:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
                 self.running.remove(seq)
+        self._inflight = ()

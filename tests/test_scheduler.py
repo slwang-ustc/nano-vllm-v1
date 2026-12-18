@@ -150,18 +150,67 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(s.cache_stats["request_hit_rate"], 0.5)
         self.assertEqual(s.cache_stats["token_hit_rate"], 256 / 514)
 
-    def test_cold_duplicates_private_until_commit_and_safe_eviction(self):
-        s = scheduler(blocks=4)
-        submit(s, 257)
-        submit(s, 257)
-        self.assertEqual(self.step(s), ([257, 257], [0, 1]))
+    def test_cold_duplicates_share_only_inside_the_scheduled_batch(self):
+        s = scheduler(blocks=3)
+        first = submit(s, 257)
+        second = submit(s, 257)
+        batch = s.schedule()
+        self.assertEqual([seq.num_new_tokens for seq in batch], [257, 1])
+        self.assertEqual(first.block_table, [0, 1])
+        self.assertEqual(second.block_table, [0, 2])
+        self.assertEqual(s.block_manager.blocks[0].ref_count, 2)
+        # A separate probe cannot see the in-flight writer. Bad results must
+        # neither publish its block nor drop either reference.
+        probe = Sequence([7] * 257)
+        self.assertEqual(s.block_manager.get_cached_blocks(probe), [])
+        with self.assertRaises(RuntimeError):
+            s.preempt(first)
+        with self.assertRaises(ValueError):
+            s.postprocess([second], [1], [0])
+        with self.assertRaises(ValueError):
+            s.postprocess(batch, [1], [0])
+        with self.assertRaises(RuntimeError):
+            s.schedule()
+        self.assertEqual(s.block_manager.get_cached_blocks(probe), [])
+        self.check_blocks(s)
+        s.postprocess(batch, [1, 1], [0, 1])
+        self.assertEqual(s.block_manager.get_cached_blocks(probe), [0])
+        self.assertEqual(s.cache_stats["intra_batch_tokens"], 256)
+        self.check_blocks(s)
+
+    def test_recycling_a_duplicate_preserves_the_other_copy(self):
+        # Exact-length prompts must each compute their last block for logits.
+        s = scheduler(blocks=2)
+        submit(s, 256)
+        submit(s, 256)
+        self.assertEqual(self.step(s), ([256, 256], [0, 1]))
         self.assertEqual(s.cache_stats["cached_tokens"], 0)
-        # Recycle the first copy. Its former hash still refers to the second copy.
-        submit(s, 257, token=9)
+        submit(s, 1, token=9)
         self.step(s)
         submit(s, 257)
         self.assertEqual(self.step(s), ([1], [0]))
         self.assertEqual(s.cache_stats["cached_tokens"], 256)
+
+    def test_scheduled_copy_does_not_consume_an_extra_idle_block(self):
+        s = scheduler(blocks=2)
+        submit(s, 256)
+        self.step(s)
+        submit(s, 256)
+        submit(s, 257)
+        self.assertEqual(self.step(s), ([256, 1], [0, 1]))
+        self.assertEqual(s.cache_stats["intra_batch_tokens"], 256)
+        self.check_blocks(s)
+
+    def test_decode_can_complete_a_shared_prefix(self):
+        s = scheduler(blocks=2)
+        first = submit(s, 255, outputs=2)
+        self.step(s)
+        second = Sequence(first.token_ids + [9], SamplingParams(max_tokens=1))
+        s.add(second)
+        self.assertEqual(self.step(s), ([1, 1], [0, 1]))
+        self.assertEqual(second.cached_prompt_tokens, 256)
+        self.assertEqual(s.cache_stats["intra_batch_tokens"], 256)
+        self.assertFalse(s.block_manager.used_block_ids)
 
     def test_preempted_sequence_can_replay_beyond_unchunked_budget(self):
         s = scheduler(size=2, blocks=3, budget=2)
