@@ -16,6 +16,8 @@ they can process after the scheduler has assigned decode work.
 3. Give the remaining prefill budget to unfinished prompts first. If the step
    has not preempted any requests, admit waiting requests from the front of
    the queue while the token, sequence and [KV block](kv-cache.md) limits allow.
+   A later admission can reuse a prefix that an earlier sequence will finish
+   writing in this step. Only the remaining suffix consumes token budget.
 4. Execute the selected token ranges. Only rows that reach the end of their
    current sequence need logits. A prefill-only step can write KV and produce
    zero output tokens. All ranks then skip the LM head, gather and sampling.
@@ -34,9 +36,10 @@ blocks, two sequence slots and no early EOS.
 | 1 | Prefill 1 token | Prefill 255 tokens | A produces its first token |
 | 2 | Decode 1 token | Prefill the remaining 45 tokens | A and B both finish |
 
-B's first 255 tokens occupy a partial block. Publishing that block before it
-is complete could let another request reuse KV that has not been computed.
-The [cache guide](kv-cache.md) explains the commit boundary.
+B's first 255 tokens occupy a partial block. B cannot share this block in step 1
+because that step leaves one slot unwritten. In step 2, B will fill the block,
+so a matching request admitted later in step 2 could reuse it if a sequence
+slot were available. The [cache guide](kv-cache.md) explains the commit boundary.
 
 ## Configure the policies
 
@@ -78,18 +81,32 @@ Dynamic chunking allows 576. With no decode work, both allow 1024.
 
 ## Admission failures and preemption
 
-A batch is validated before any of its requests enter the queue. Each prompt
-must be nonempty, leave room for generation and fit the full step budget if
-chunking is off. The output limit must be positive. A request must also fit
-alone in the KV pool for up to `min(prompt_tokens + max_tokens, max_model_len) - 1`
-cached tokens. Its final sampled token never needs a forward pass.
+Prompts must be nonempty and leave room for at least one output token. The
+output limit must be positive. Each request must fit alone in the KV pool for
+up to `min(prompt_tokens + max_tokens, max_model_len) - 1` cached tokens.
+The final sampled token never needs its own forward pass.
 
-If a running request has no writable KV space, the scheduler can preempt an
-unscheduled request from the tail, preferring partial prefills over decode
-requests as victims. It releases that request's blocks and returns it to the
-front of the waiting queue. On readmission, the scheduler reuses any surviving
-prefix and recomputes the rest in bounded chunks, even if the original prompt
-fit in a single step.
+With chunking off, only the **uncached suffix** must fit in one step.
+For example, a 257-token prompt fits a 256-token budget if it can reuse the
+first block of 256 tokens. A preceding decode can finish that block in the
+same step. Preflight considers both existing blocks and potential producers
+before enqueueing the batch. Admission checks actual matches again. If an
+expected prefix was evicted or never produced and no running request can
+supply it, the engine cancels that request and raises `PromptBudgetError`
+with its ID. Other queued requests can proceed on the next `step()`.
+A failed `generate()` also cancels its remaining queued prompts.
+
+The scheduler sizes each chunk from the token budget. If KV space cannot
+hold the planned chunk, a waiting request stays queued. A running request
+may preempt unscheduled work from the tail, starting with partial prefills.
+It can even preempt itself. Preemption releases blocks, moves the request
+to the front of the queue and prevents new admissions in that step.
+
+Replays reuse surviving prefixes. Without chunking, a replay waits for
+enough budget or for a running decode to complete a prefix. Only when the
+replay would otherwise stall an idle engine can it split a history longer
+than the full step budget. The [original scheduler tests](../../tests/test_original_scheduler.py)
+capture these scheduling decisions against commit `357860a`.
 
 Use `--record-steps` in the serving benchmark to compare `batch_limit`,
 `prefill_budget`, `prefill_tokens` and `decode_tokens`. See the

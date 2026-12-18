@@ -1,0 +1,63 @@
+# CPU 回归测试与差分验证
+
+[English](../en/testing.md) · **简体中文** · [项目首页](../../README.zh-CN.md)
+
+修改调度器或 KV 缓存前，先确认哪些行为应当保持不变。这里的基准是本项目的
+[`357860a`](https://github.com/slwang-ustc/nano-vllm-v1/commit/357860a688f1a9ed4b36881b5fc86144be703468)。
+[兼容性测试](../../tests/test_original_scheduler.py)固定了十个原版调度案例。
+[差分工具](../../tests/differential/)用相同的请求和合成采样结果逐步对比两个版本。
+
+## 在本地运行
+
+以下命令适用于 Linux 上的独立 Python 3.10–3.12 环境。在仓库根目录执行。
+无需 GPU、模型权重、FlashAttention、Triton 或 Transformers。
+
+```bash
+python -m pip install -r tests/requirements-cpu.txt
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1+cpu
+python -m unittest discover -s tests -v
+python -m tests.differential
+```
+
+若已有可用的 PyTorch，可以沿用原环境。缺少 PyTorch 时，单元测试会跳过依赖它的项目，
+差分工具中的 `runner` 需要 PyTorch。可单独运行 `python -m tests.differential --suite static`。
+普通单元测试不依赖 Git 历史。差分工具从本地 Git 对象读取固定版本的源码，
+不切换分支、不修改工作区。浅克隆缺少基准提交时，先执行 `git fetch --unshallow`。
+测试依赖断言，请勿使用 `python -O`。
+
+## 快速与完整测试
+
+[GitHub Actions](../../.github/workflows/cpu-tests.yml) 在 Python 3.10 和 3.12 上分别运行单元测试。
+每次推送和提交 PR 时附加快速差分。每周一北京时间 03:17 或手动触发时附加完整差分。
+手动执行可在 GitHub 的 **Actions → CPU tests → Run workflow** 中选择分支。
+
+| 测试组 | 快速 | 完整 | 检查内容 |
+|---|---:|---:|---|
+| `static` | 129 | 10,000 | 同时到达的请求、共享前缀、预填充预算和 KV 压力 |
+| `staggered` | 64 | 20,000 | 分时到达、解码补满前缀、非分块准入 |
+| `replay` | 64 | 1,875 | 抢占后的重算时机及块边界 |
+| `state` | 64 | 12,000 | 四种策略下的 KV 读取历史、写入冲突、引用计数、释放及预算 |
+| `runner` | 12 | 800 | 相同调度结果经序列化往返后，输入、位置、槽位、块表与采样行是否一致 |
+
+前三组还逐步比较请求顺序、命中长度、计算量、物理块表、采样行和抢占对象。
+`state` 独立核对当前实现的状态。`runner` 使用固定随机流和 CPU 张量，复现时从头回放。
+[两层 Qwen3 测试](../../tests/test_qwen3_cpu.py)另用合成权重和 CPU 注意力实现，
+将分页执行的 logits 与逐条完整重算进行对照。真实内核和硬件性能仍需按[硬件验证清单](architecture.md)检查。
+
+## 定位差异
+
+```bash
+python -m tests.differential --full
+python -m tests.differential --suite static --seed 7944
+python -m tests.differential --suite state --seed 3
+python -m tests.differential --suite runner --full
+```
+
+遇到非预期差异时，工具以非零状态退出。可按错误信息中的测试组和种子复现。
+前三组中，`exact` 表示轨迹完全相同，`exact_with_unsampled_steps` 表示其中含有不采样的分块步骤。
+原版触发已知断言时，分别统计修复后完成的请求组和明确拒绝的超预算、超容量请求组。
+当前版本触发断言或无法完成原本有效的请求会导致失败。
+
+快速测试固定包含种子 7944。原版用一个只写入 1 个 token 的块覆盖了完整前缀的索引。
+修复后，第 4 步第一条请求可复用 768 个 token，只需计算 2 个。工具只修正原版轨迹中的
+这一行，其他字段仍逐一核对。若修改了预期行为，应先解释差异并补充最小回归用例。

@@ -25,6 +25,12 @@ outputs. Its virtual clock advances by 1 ms per step plus 0.01 ms per scheduled
 token and skips ahead through idle gaps. Use it to check decisions and counts.
 Only real inference can measure hardware throughput and latency.
 
+Use a new path for each `--json-output` report. To replace an existing report,
+pass `--overwrite` on the command line. The input configuration is always
+protected, including paths that refer to the same file through links.
+`--dry-run` ignores the configuration's `json_output`. To save a preview, pass
+`--json-output` explicitly and choose a separate plan file.
+
 ## Replay a fixed workload
 
 This burst submits 32 prompts together. Each prompt needs 513 input tokens,
@@ -37,7 +43,7 @@ python serving_bench.py --simulate --num-requests 32 --request-rate 0 \
     --random-input-len 513 --shared-prefix-len 512 --random-output-len 16 \
     --max-num-batched-tokens 128 --max-num-seqs 8 \
     --adaptive-batching --dynamic-chunked-prefill \
-    --record-steps --json-output /tmp/nanovllm-serving.json
+    --record-steps --json-output /tmp/nanovllm-prefix.json
 ```
 
 The `--random-*-len` options fix the lengths. The runner randomizes the input
@@ -86,11 +92,30 @@ changes. The runner checks every input and output length before reporting.
 - Keep `--shared-prefix-len` within the shortest possible prompt.
 - Fit input plus output within `--max-model-len`. The CLI checks each weighted
   pair separately and the sum of the two maxima for independent ranges.
-- If the longest prompt exceeds `--max-num-batched-tokens`, use
-  `--chunked-prefill` or `--dynamic-chunked-prefill`. The latter enables chunking.
+- Benchmark trials start with an empty logical cache, so the CLI checks the
+  longest possible cold prompt against `--max-num-batched-tokens`. Enable
+  `--chunked-prefill` or `--dynamic-chunked-prefill` for longer prompts.
 - Simulation uses 4096 KV blocks by default. The largest request must satisfy
   `input + output - 1 <= 256 * num_kvcache_blocks`. Use `--num-kvcache-blocks`
   to vary memory pressure in simulation.
+
+## Replay the original benchmark inputs
+
+The default generator separates random streams, so matching the seed alone
+does not reproduce the inputs from commit `357860a`. To replay the old
+prompt IDs, output targets and arrival times with the original defaults, run
+
+```bash
+python bench.py --simulate --legacy-workload
+python serving_bench.py --simulate --legacy-workload
+```
+
+Offline replay uses uniform lengths and seed 0 by default. Online replay uses
+fixed lengths and seed 100. It skips the random draws for the original 50
+warmup prompts even with `--warmup-requests 0`. Online seeds must fit in
+32 bits across all repetitions. Omit `--length-mix` and shared prefixes.
+Replay retains today's warmup isolation and timing rules. Check those rules
+and the hardware before comparing historical throughput.
 
 ## Warmup and measurement
 

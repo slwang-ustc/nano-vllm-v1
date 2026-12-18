@@ -38,7 +38,7 @@ Nano-vLLM-v1 是一个帮助开发者学习大语言模型推理原理的轻量�
 |---|---|---|
 | 请求调度 | 优先预填充，每步在[预填充和解码之间二选一](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/scheduler.py#L25-L73) | [优先解码](docs/zh-CN/scheduler.md)，同一步内可用剩余预算执行预填充 |
 | 负载控制 | 使用固定的并发上限和 token 预算 | 可在硬上限内动态调整请求准入数量和预填充预算 |
-| 前缀缓存 | [复用匹配的 KV 块](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/block_manager.py#L58-L92) | 还可分别统计 [token 级和请求级命中率](docs/zh-CN/kv-cache.md) |
+| 前缀缓存 | [复用匹配的 KV 块](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/block_manager.py#L58-L92) | 支持[同批次内复用完整前缀块](docs/zh-CN/kv-cache.md)，分别统计同批复用和跨批命中 |
 | 张量并行进程间消息 | 使用[固定 1 MiB 共享缓冲区](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/model_runner.py#L41-L48) | 通过[每个进程的独立管道](nanovllm/engine/ipc.py)传输本步 token 切片和块表 |
 | 性能测试 | [离线吞吐量测试](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/bench.py) | 支持离线和在线负载、CPU 模拟及[调度策略消融实验](docs/zh-CN/experiments.md) |
 
@@ -132,6 +132,7 @@ python serving_bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --en
     --request-rate 8 --record-steps --json-output /tmp/nanovllm-serving-gpu.json
 ```
 
+每次运行请为 JSON 报告选择新路径。确认要覆盖旧报告时，可加 `--overwrite`。
 在 8 张 GPU 上测试 Qwen3-14B 时，将任一 GPU 命令中的参数改为 `--tensor-parallel-size 8`。
 参数扫描和调度策略对比见[实验指南](docs/zh-CN/experiments.md)。
 
@@ -148,6 +149,7 @@ python serving_bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --en
 | [性能测试](docs/zh-CN/benchmark.md) | 运行离线批量推理，或在进程内模拟在线请求到达。 |
 | [性能指标](docs/zh-CN/metrics.md) | 解读延迟、吞吐量、有效吞吐量和缓存统计。 |
 | [对照实验](docs/zh-CN/experiments.md) | 比较调度策略、扫描多组参数并恢复中断的实验。 |
+| [CPU 测试](docs/zh-CN/testing.md) | 对照原版调度轨迹，按种子复现回归问题。 |
 
 ## 致谢与许可
 

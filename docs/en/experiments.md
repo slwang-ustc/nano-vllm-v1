@@ -18,7 +18,8 @@ python serving_bench.py --config benchmarks/configs/mixed-scheduling.json \
 ```
 
 The first command prints the plan without generating prompts, loading an engine
-or probing devices. Add `--json-output /tmp/nano-plan.json` to save it.
+or probing devices. It ignores the configuration's `json_output`. Add
+`--json-output /tmp/nano-plan.json` on the CLI to save a separate plan.
 The second command runs the trials. Choose a fresh output directory.
 
 Two arrival patterns (burst and 1000 requests/s) × two token budgets (128 and 256)
@@ -39,7 +40,7 @@ switches and their `--no-` forms unset. The runner controls them automatically.
 | `both` | On | On |
 
 For each parameter point, repetition 1 uses the base seed. Each subsequent
-repetition increments it by one and rotates the policy order. The generator
+repetition increments it by one and rotates the policy order. By default the generator
 uses independent random streams for lengths, prompt tokens, arrivals and warmup.
 Changing only the arrival rate preserves the prompt contents and lengths.
 
@@ -74,7 +75,9 @@ or YAML object with hyphenated keys or underscores, arrays for lists and native
 booleans. Quote weighted length strings in YAML and install PyYAML to read it.
 CLI options override file values, which override defaults. A scalar on the CLI
 can replace a list in the file for the same axis, and vice versa. Choose one
-form per axis within a single source. Pass `--dry-run` and `--resume` on the CLI.
+form per axis within a single source. Pass `--dry-run`, `--resume` and
+`--overwrite` on the CLI only. `--overwrite` applies to a single JSON output.
+It never authorizes replacing a matrix directory or input configuration.
 
 ### Preview a GPU sweep
 
@@ -103,18 +106,29 @@ Matrices default to a timestamped folder under `benchmarks/results/`.
 |---|---|
 | `plan.json` | Effective configuration, trial ID, parameter point, repetition, seed and policy |
 | `runs/<run_id>.json` | Request details, system metrics, optional traces and samples, or failure reason |
-| `runs.csv` | Status and key measurements for each attempted trial |
+| `runs.csv` | Status, effective resource limits and key measurements for each attempted trial |
 | `profiles.csv` | Counts, latency P95 and throughput per length profile over the full trial window |
 | `summary.csv`, `summary.json` | Valid counts, medians, sample standard deviations and paired changes per point and policy |
 
-Check `paired_runs`, `missing_baselines` and `fingerprint_mismatches` first.
-The [comparison code](../../benchmarks/comparison.py) pairs successful trials by
-point, repetition, seed and fingerprint. It computes `100 × (policy − static) / static`
+Check `paired_runs`, `missing_baselines`, `fingerprint_mismatches` and
+`resource_mismatches` first. The [comparison code](../../benchmarks/comparison.py)
+pairs successful trials with matching point, repetition, seed, workload fingerprint
+and runtime conditions. It computes `100 × (policy − static) / static`
 for each pair, then takes the median. A negative `ttft_p95_ms_delta_pct_median`
 means lower P95 time to first token. A positive `output_tokens_per_s_delta_pct_median`
 means higher output throughput. A P95 median summarizes per-trial P95 values.
 Missing or zero baselines and undefined [metrics](metrics.md) contribute no
 percentage. Empty statistics appear as JSON `null` or blank CSV fields.
+
+After a restart, available GPU memory can change even with an identical plan.
+Compare `kv_blocks_total`, `effective_max_model_len` and `environment_id` in
+`runs.csv`. A mismatch excludes the pair. If repeats of one policy at one
+point span multiple conditions, `mixed_resources` is true and the runner keeps
+the individual measurements but leaves group statistics and deltas empty.
+
+Simulation uses the fixed ID `simulation`. For inference the ID hashes the host
+name, model path, PyTorch version and device selection environment variables.
+It does not verify physical GPU identity or file contents.
 
 ## Resume an interrupted matrix
 
@@ -123,8 +137,12 @@ python serving_bench.py --config benchmarks/configs/mixed-scheduling.json \
     --output-dir benchmarks/results/mixed-cpu --resume
 ```
 
+Plan version 3 requires runtime resource checks. Version 1 predates same-step
+prefix reuse and version 2 lacks these checks. Start a new directory for either
+older format, and whenever hardware, code or weights change.
 With a matching plan, the runner checks the report digest and regenerated
 workload fingerprint, reruns missing, damaged or failed trials and rebuilds
-the tables. Digests omit code and weights. Use a new folder if either changes.
+the tables. Keep input configurations separate from generated files.
 Failures stop the matrix unless `--continue-on-error` starts a fresh engine
-for remaining trials. Failures or fingerprint mismatches return a nonzero exit status.
+for remaining trials. The CLI exits with a nonzero status for failed trials,
+fingerprint or resource mismatches, and mixed runtime conditions.

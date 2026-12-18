@@ -14,9 +14,9 @@ allocating model weights.
 |---|---|---|
 | Submit | Tokenize text or accept token IDs, validate the batch and assign each sequence a request ID. | [LLMEngine](../../nanovllm/engine/llm_engine.py) |
 | Schedule | Prioritize decode, continue partial prompts and admit new requests within token, sequence and cache limits. | [Scheduler](../../nanovllm/engine/scheduler.py) |
-| Reserve | Pin reusable prefix blocks and reserve writable blocks for the selected token ranges. | [BlockManager](../../nanovllm/engine/block_manager.py) |
+| Reserve | Pin matching blocks, including those scheduled to become full in this step, and reserve writable blocks for the remaining tokens. | [BlockManager](../../nanovllm/engine/block_manager.py) |
 | Execute | Build positions, attention metadata and physical KV slots. Run the model, then sample only rows that have reached the end of their current input. | [ModelRunner](../../nanovllm/engine/model_runner.py) |
-| Commit | Publish newly computed full blocks, advance cached lengths, append sampled tokens and release completed requests. | [Scheduler](../../nanovllm/engine/scheduler.py) |
+| Commit | Publish computed full blocks to the global cache, advance cached lengths, append sampled tokens and release completed requests. | [Scheduler](../../nanovllm/engine/scheduler.py) |
 | Observe | Record step counts and, when enabled, the times at which output tokens became available. | [EngineMetrics](../../nanovllm/engine/metrics.py) |
 
 The engine runs this loop until both queues are empty. A partial prefill can
@@ -101,12 +101,17 @@ vocabulary size and the sharded linear dimensions.
 
 - **Initialization.** Each rank loads its weights and runs a synthetic forward
   pass to measure peak memory before allocating KV. All ranks use the smallest
-  available block count. The [benchmark](benchmark.md) has a separate request warmup.
+  available block count. [Worker startup](../../nanovllm/engine/workers.py) checks
+  each rank at device setup, weight loading, memory profiling, KV allocation
+  and final readiness after optional graph capture. Rank 0 waits up to 600 seconds
+  for peers at each checkpoint. The [benchmark](benchmark.md) warms up requests separately.
 - **Dispatch.** Rank 0 serializes one [StepBatch](../../nanovllm/engine/ipc.py)
   and sends it over a dedicated pipe to each worker. Each row carries the
   current token slice, cached offset and complete block table. A worker can
   reconstruct positions after preemption without receiving the full history.
-  This removes the old 1 MiB message limit while retaining one send per worker.
+  Each POSIX pipe write has a 60-second deadline per batch and worker.
+  Large messages can exceed 1 MiB. The pipe deadline does not interrupt a
+  running GPU kernel or NCCL collective.
 - **Attention.** [Triton writes KV](../../nanovllm/layers/attention.py) to the
   selected slots. Prefill and mixed batches use variable-length FlashAttention.
   Eligible pure decode batches can replay a captured graph. Padded rows have
@@ -114,6 +119,16 @@ vocabulary size and the sharded linear dimensions.
 - **Sampling.** All ranks skip the language model head when there are no
   eligible rows. Otherwise they compute their vocabulary shards and gather
   logits on rank 0 for sampling. Call `exit()` to release workers and pipes.
+
+### Recovering from a failed step
+
+If `step()` raises `BatchPreparationError` before dispatch, the next `step()`
+retries the reserved batch in its original order. The same applies to a failed
+simulation clock update. Step counters advance once on success. Keep calling
+`step()` until `is_finished()` before submitting new work, or call `exit()` to
+discard the batch. After a possible partial dispatch or invalid model
+results, the engine stops accepting work, releases resources and propagates
+the error. Create a fresh engine before submitting new work.
 
 ## Validation
 
@@ -133,7 +148,7 @@ since stochastic sampling can change later inputs.
 | Hardware check | What to verify |
 |---|---|
 | Single GPU, eager execution | Compare chunked and full prefill logits for 300 tokens with a 128-token budget, 1025 with 1024, and mixed prompts of lengths 1 and 300 with 256. |
-| Prefix reuse at TP 1, 2 and 8 | Repeat a 513-token input, check the 512-token hit against a cold run and verify all block references are released. |
+| Prefix reuse at TP 1, 2 and 8 | Compare logits for 513-token prompts sharing 512 tokens across the same step and separate steps against independent cold runs. Verify all block references are released. |
 | TP 2 and 8 with long histories | Decode 512 sequences of length 1024 and 128 of length 4096. Check rank agreement, peak memory and IPC cost. |
 | CUDA Graphs | Compare pure decode against eager execution, including padded batches. Check that prefill and mixed batches follow the eager path. |
 | Worker lifecycle | Repeat startup and shutdown, including a controlled worker failure. Check that the port, pipes and process group are released. |

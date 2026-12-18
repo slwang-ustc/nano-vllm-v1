@@ -63,17 +63,26 @@ finally:
 
 ## 系统计数与缓存复用
 
-`llm.get_metrics()` 返回当前快照。所有速率均以 `elapsed_s` 为分母，
+`llm.get_metrics()` 返回当前快照。各项吞吐量以 `elapsed_s` 为分母，
 即初始化或上次重置以来经过的秒数，包含空闲时间。
 
 | 字段 | 解读方法 |
 |---|---|
+| `accepted_requests`、`completed_requests`、`cancelled_requests` | 已入队、已完成、入队后被取消的请求数。入队前拒绝的请求不计入。 |
 | `requests_per_s`、`output_tokens_per_s`、`total_tokens_per_s` | 分别用完成请求数、生成 token 数、原始输入与生成 token 总数除以经过的秒数。请求完成时累计输入，每生成一个 token 就累计一次输出。 |
 | `scheduled_prefill_tokens`、`scheduled_decode_tokens` | 实际参与调度的 token 数。缓存复用会减少计算量，重算会增加计算量。 |
 | `waiting`、`running`、`peak_waiting`、`peak_running` | 等待队列和运行队列的当前长度及峰值。`preemptions` 统计抢占次数，同一请求可累计多次。 |
 | `steps`、`mean_batch_size`、`max_batch_size` | 调度步数、每步选中的序列数均值和最大值 |
 | `kv_usage`、`peak_kv_usage` | 在用物理 KV 块的比例。峰值在已完成请求释放块之前采样。 |
+| `cache.intra_batch_tokens` | 同批复用的输入 token 数。共享的块由另一个请求在本步写满。 |
+| `cache.inter_batch_tokens` | 跨批复用的输入 token 数。缓存块在之前的步骤已提交，可能仍在使用中。 |
 | `cache.token_hit_rate`、`cache.request_hit_rate` | 复用的输入 token 数占原始输入 token 数的比例，以及至少命中一次的请求占已准入请求的比例。各请求仅在首次准入时计入。 |
+
+缓存计数反映首次准入时预留的复用量，即使该批随后被取消也会保留。重试沿用原有预留，不会重复计数。
+`cache.cached_tokens` 包含两种来源的复用。每条请求明细也满足
+`cached_tokens = intra_batch_tokens + inter_batch_tokens`。
+可通过[三请求实验](kv-cache.md)区分本步共享与复用先前计算的 KV。
+两项计数均不含输出 token。
 
 实际推理时，设置 `enable_metrics=True` 可保留每个请求的明细。
 定期调用 `drain_request_metrics()` 取走已完成请求的记录及其 token 间隔，避免明细持续占用内存。
@@ -88,7 +97,8 @@ finally:
 因此长输出的样本更多。无定义的值会被排除。每个长度分组的吞吐量都以整轮测量时长为分母。
 
 按需组合 `--slo-ttft-ms`、`--slo-tpot-ms` 和 `--slo-e2e-ms`。
-请求的每一项指定指标都小于或等于上限才算达标。只有一个输出 token 时跳过 TPOT 检查。
+请求的每一项指定指标都小于或等于上限才算达标。比较前将测量值与上限都舍入到纳秒精度（毫秒保留六位小数）。
+只有一个输出 token 时跳过 TPOT 检查。
 达标数 `slo_passed` 除以完成请求数得到达标率 `slo_attainment`，除以测量秒数得到达标吞吐量
 `goodput_rps`。未设置任何上限时，这三个字段均为 `null`。跨轮配对方法见[对照实验](experiments.md)。
 

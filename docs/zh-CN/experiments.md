@@ -18,7 +18,7 @@ python serving_bench.py --config benchmarks/configs/mixed-scheduling.json \
 ```
 
 第一条命令只打印展开的实验计划，不生成提示、不初始化引擎，也不探测设备。
-加上 `--json-output /tmp/nano-plan.json` 即可保存计划。
+预览会忽略配置中的 `json_output`。在命令行加上 `--json-output /tmp/nano-plan.json` 可单独保存计划。
 第二条命令执行计划。首次执行请选择新目录或空目录。
 
 两种到达方式（突发和每秒 1000 个请求）× 两档 token 预算（128 和 256）
@@ -39,7 +39,7 @@ python serving_bench.py --config benchmarks/configs/mixed-scheduling.json \
 | `both` | 开 | 开 |
 
 每个参数点的第 1 轮使用基础种子，之后每轮将种子加 1，并轮换策略的执行顺序。
-长度、输入 token、到达时间和预热使用独立的随机流。
+默认情况下，长度、输入 token、到达时间和预热使用独立的随机流。
 仅改变到达率时，请求的输入内容和长度保持一致。
 
 同一轮内，各策略使用相同的请求。SHA-256 指纹 `workload_fingerprint` 覆盖
@@ -73,7 +73,8 @@ python serving_bench.py --simulate --num-requests 16 --warmup-requests 2 \
 YAML 的长度配比需要用引号包裹，并需安装 PyYAML 才能读取配置。
 命令行参数优先于配置文件，配置文件优先于默认值。
 同一维度可以在命令行用单值替换文件中的列表，反之亦然。
-同一来源里，每个维度只选一种写法。`--dry-run` 和 `--resume` 需从命令行传入。
+同一来源里，每个维度只选一种写法。`--dry-run`、`--resume` 和 `--overwrite` 只能从命令行传入。
+`--overwrite` 仅允许替换单个 JSON 输出文件，不能覆盖实验矩阵目录或输入配置。
 
 ### 预览 GPU 参数扫描
 
@@ -102,17 +103,25 @@ python serving_bench.py --model /path/to/Qwen3-14B --dry-run \
 |---|---|
 | `plan.json` | 有效配置、任务 ID、参数点、轮次、种子和策略 |
 | `runs/<run_id>.json` | 请求明细、系统指标、可选的步骤跟踪与设备采样，或失败原因 |
-| `runs.csv` | 每次已尝试实验的状态和主要指标 |
+| `runs.csv` | 每次已尝试实验的状态、实际资源上限和主要指标 |
 | `profiles.csv` | 各长度组的请求数、P95 延迟及按整轮测量时间计算的吞吐贡献 |
 | `summary.csv`、`summary.json` | 每个参数点和策略的有效次数、中位数、样本标准差及配对变化率 |
 
-先看 `paired_runs`、`missing_baselines` 和 `fingerprint_mismatches`。
-[比较程序](../../benchmarks/comparison.py)按参数点、轮次、种子和指纹配对成功的实验。
+先看 `paired_runs`、`missing_baselines`、`fingerprint_mismatches` 和 `resource_mismatches`。
+[比较程序](../../benchmarks/comparison.py)仅配对参数点、轮次、种子、负载指纹和运行条件均相同的成功实验。
 每一对先计算 `100 × (策略值 − 静态基线值) / 静态基线值`，再取中位数。
 `ttft_p95_ms_delta_pct_median` 为负值表示 P95 首 token 延迟降低，
 `output_tokens_per_s_delta_pct_median` 为正值表示输出吞吐提高。
 P95 的中位数取自每轮各自的 P95。基线缺失、基线为零或[指标](metrics.md)无定义时，
 该项不参与百分比计算。空统计量在 JSON 中为 `null`，在 CSV 中留空。
+
+即使计划相同，重启后的可用显存也可能变化。请检查 `runs.csv` 中的实际 KV 块数
+`kv_blocks_total`、有效上下文上限 `effective_max_model_len` 和环境标识 `environment_id`。
+其中任一项不同，该对实验就不参与比较。若同一参数点、同一策略的多轮实验运行条件不一致，
+`mixed_resources` 为真，程序保留每轮结果，将该组的汇总指标和配对变化率留空。
+
+模拟环境的标识固定为 `simulation`。真实推理时，标识由主机名、模型路径、PyTorch 版本和
+选择设备的环境变量计算哈希得到。它不能核验物理 GPU 身份或文件内容。
 
 ## 中断后续跑
 
@@ -121,8 +130,10 @@ python serving_bench.py --config benchmarks/configs/mixed-scheduling.json \
     --output-dir benchmarks/results/mixed-cpu --resume
 ```
 
-续跑要求有效计划一致。运行器检查已保存的报告摘要和重新生成的负载指纹，
+续跑要求有效计划一致。第 3 版实验计划要求校验实际资源。第 1 版没有同批前缀复用，
+第 2 版缺少资源校验。旧版结果以及硬件、代码或权重变化后的实验，请另选新目录运行。
+运行器检查已保存的报告摘要和重新生成的负载指纹，
 补跑缺失、损坏或失败的任务，再重建汇总表。
-摘要仅覆盖报告和工作负载，修改代码或更换权重后请另建目录。
+请将输入配置与程序生成的文件分开保存。
 默认遇错停止。使用 `--continue-on-error` 时，运行器会为剩余任务启动新引擎。
-若有任务失败或配对指纹不符，程序返回非零退出码。
+若有任务失败、配对指纹或资源不符，或同组多轮的运行条件不一致，命令行返回非零退出码。

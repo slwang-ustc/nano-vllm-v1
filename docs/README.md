@@ -14,3 +14,4 @@ Choose a guide in either language. Each page links to the same topic in the othe
 | [Offline and serving benchmarks](en/benchmark.md) | [离线与在线压测](zh-CN/benchmark.md) |
 | [Metrics and timing](en/metrics.md) | [指标与计时口径](zh-CN/metrics.md) |
 | [Ablations, parameter sweeps and recovery](en/experiments.md) | [消融实验、参数扫描与断点续跑](zh-CN/experiments.md) |
+| [CPU regression and differential tests](en/testing.md) | [CPU 回归测试与差分验证](zh-CN/testing.md) |

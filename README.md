@@ -42,7 +42,7 @@ Both engines support chunked prefill and prefix caching. This comparison uses
 |---|---|---|
 | Scheduling | Prefill takes priority. Each step runs [prefill or decode](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/scheduler.py#L25-L73). | [Decode runs first](docs/en/scheduler.md). Prefill can use the remaining budget in the same step. |
 | Load control | Fixed sequence and token limits | Optional adaptive admission and dynamic prefill budgets within those limits |
-| Prefix caching | [Reuses matching KV blocks](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/block_manager.py#L58-L92) | Also reports [token and request hit rates](docs/en/kv-cache.md) |
+| Prefix caching | [Reuses matching KV blocks](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/block_manager.py#L58-L92) | [Shares full prefix blocks within a batch](docs/en/kv-cache.md) and tracks same-step and earlier-step reuse separately |
 | Tensor-parallel worker messages | [Fixed 1 MiB shared buffer](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/model_runner.py#L41-L48) | [Per-worker pipes](nanovllm/engine/ipc.py) carry the current token slice and block table |
 | Benchmarking | [Offline throughput test](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/bench.py) | Offline and serving workloads, CPU simulation and [paired policy comparisons](docs/en/experiments.md) |
 
@@ -139,6 +139,7 @@ python serving_bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --en
     --request-rate 8 --record-steps --json-output /tmp/nanovllm-serving-gpu.json
 ```
 
+Choose a fresh JSON output path for each run. Use `--overwrite` to replace an existing report.
 For Qwen3-14B on eight GPUs, set `--tensor-parallel-size 8` in either GPU command.
 See the [experiment guide](docs/en/experiments.md) for sweeps and policy comparisons.
 
@@ -156,6 +157,7 @@ KV cache reuse, then show how to measure their effects on throughput and latency
 | [Benchmarks](docs/en/benchmark.md) | Run offline batches or replay arrivals in process. |
 | [Metrics](docs/en/metrics.md) | Interpret latency, throughput, goodput and cache statistics. |
 | [Experiments](docs/en/experiments.md) | Compare policies, sweep settings and resume a run. |
+| [CPU tests](docs/en/testing.md) | Replay scheduling decisions and reproduce a failing test case. |
 
 ## Acknowledgements and license
 

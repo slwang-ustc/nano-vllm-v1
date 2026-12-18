@@ -4,8 +4,8 @@
 
 Attention stores a key and a value for each processed token at each layer.
 A [sequence](../../nanovllm/engine/sequence.py) maps its logical blocks to physical
-blocks through `block_table`. This lets a sequence grow without contiguous memory
-and lets several requests share an already computed prefix.
+blocks through `block_table`. Several requests can share a full prefix block,
+even if the first request is scheduled to finish writing it in the same step.
 
 ## See a cache hit on CPU
 
@@ -15,27 +15,32 @@ uses the real block manager with synthetic tokens and a virtual clock.
 ```bash
 python serving_bench.py --simulate --num-requests 3 --request-rate 0 \
     --warmup-requests 0 --random-input-len 513 --shared-prefix-len 512 \
-    --random-output-len 8 --max-num-seqs 1 --max-num-batched-tokens 128 \
-    --chunked-prefill
+    --random-output-len 8 --max-num-batched-tokens 2048 \
+    --max-num-seqs-list 1 2 3
 ```
 
-All three requests arrive together. With one sequence slot, the first request
-finishes before the next one checks the cache. Its first 512 tokens occupy two
-complete blocks. The next two requests reuse both and process token 513.
+Three prompts arrive together with a cold cache. Each has 513 tokens and shares
+the first 512 with the others. Look at `system.cache` in each
+[`runs/<run_id>.json` report](experiments.md). Varying the admission limit
+changes **when** the prefix is reused, while the amount reused stays the same.
 
-```text
-Prefix hit rate 66.54% of tokens, 66.67% of requests
-```
+| `max_num_seqs` | `intra_batch_tokens` | `inter_batch_tokens` | `token_hit_rate` |
+|---:|---:|---:|---:|
+| 1 | 0 | 1,024 | 66.54% |
+| 2 | 512 | 512 | 66.54% |
+| 3 | 1,024 | 0 | 66.54% |
 
-| Field in `llm.get_metrics()["cache"]` | Calculation | Example |
-|---|---|---|
-| `token_hit_rate` | `cached_tokens / prompt_tokens` | 1,024 / 1,539 |
-| `request_hit_rate` | `hit_requests / requests` | 2 / 3 |
+With two slots, A and B enter the first batch. A reserves blocks `[0, 1, 2]`.
+B references the same first two blocks and gets its own tail `[0, 1, 3]`.
+A contributes 513 tokens to the forward pass and B contributes just one.
+Both attend to 513 tokens. C later reuses the two committed blocks and also
+contributes just one token. The whole trial schedules **515 prefill tokens**.
 
-The [scheduler](scheduler.md) counts each request at its first admission.
-Queue retries, repeated prefix lookups and readmission after preemption leave
-both counts unchanged. Rates start at zero. Each detailed request record
-retains its original `cached_tokens` value.
+The [scheduler](scheduler.md) counts each request at first admission only.
+Here `cached_tokens` totals 1,024 of 1,539 input tokens, and `request_hit_rate`
+is 2/3 (66.67%). Repeated lookups and readmission after preemption leave both
+counts unchanged. These are logical reuse counts. GPU numerical equivalence
+and performance remain on the [hardware checklist](architecture.md).
 
 ## Why block boundaries matter
 
@@ -53,23 +58,31 @@ a previous completed forward pass and no eviction.
 | 513 | 512 | 1 |
 
 A **chunk** is work scheduled in one step. A **block** is a storage unit.
-A 128-token chunk can fill half of a 256-token block. The second chunk
-finishes the block and makes it eligible for reuse.
+A 128-token chunk can fill half of a 256-token block. Even if the scheduler
+knows the rest of the prompt, that half block stays private. It can be shared
+once the second half is scheduled to finish the block.
 
 ## Life of a block
 
 1. **Look up.** The [block manager](../../nanovllm/engine/block_manager.py)
    hashes each complete block's token IDs together with the previous block's
-   hash. It checks the stored token IDs and stops at the first miss.
+   hash. It looks in the current batch's temporary index first, then in the
+   global index of committed blocks. It verifies token IDs and stops at the
+   first miss.
 2. **Reserve.** Pin matching blocks before taking free slots. An active hit
    increments the reference count. An idle hit also leaves the free queue.
    For `c` cached tokens and `n` tokens to process, the sequence needs
-   `ceil((c + n) / B)` total blocks. New writable blocks remain private.
-3. **Commit.** After successful execution, publish newly completed blocks with
-   indices in `[c // B, (c + n) // B)`. A newly sampled token enters KV on
-   its next forward pass. Two identical cold requests admitted in the same
-   step can therefore allocate separate blocks.
-4. **Release.** Completion or preemption drops references. A zero-reference
+   `ceil((c + n) / B)` total blocks. Only blocks with indices in
+   `[c // B, (c + n) // B)` will become full this step. Their hashes enter the
+   temporary index. The writer stays scheduled and later requests can reference
+   these blocks without writing them again.
+3. **Execute.** At each layer the model projects only the scheduled token
+   slices. The [attention layer](../../nanovllm/layers/attention.py) writes
+   those keys and values before reading the block tables for paged attention.
+   B can therefore use the prefix computed by A at that very layer.
+4. **Commit.** Successful execution publishes the completed blocks to the
+   global prefix index. A sampled token enters KV on its next forward pass.
+5. **Release.** Completion or preemption drops references. A zero-reference
    block returns to the free queue and keeps its cached content until reuse.
    Overwriting a slot removes the old hash entry only if it still points to
    that slot. Blocks in use by another sequence remain pinned.

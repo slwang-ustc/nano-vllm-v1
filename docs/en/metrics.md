@@ -66,17 +66,27 @@ Both run in process and exclude model initialization and request warmup.
 
 ## System counters and cache reuse
 
-`llm.get_metrics()` returns a snapshot. The denominator for all rates is
+`llm.get_metrics()` returns a snapshot. The denominator for throughput is
 `elapsed_s` since initialization or reset, including idle time.
 
 | Fields | How to read them |
 |---|---|
+| `accepted_requests`, `completed_requests`, `cancelled_requests` | Requests enqueued, completed, or cancelled after enqueueing. Rejection before enqueueing does not affect these counts. |
 | `requests_per_s`, `output_tokens_per_s`, `total_tokens_per_s` | Divide completed requests, generated tokens, or original input plus generated tokens by elapsed seconds. Inputs count on completion, outputs as generated. |
 | `scheduled_prefill_tokens`, `scheduled_decode_tokens` | Actual work scheduled. Cache reuse saves work and recomputation adds work. |
 | `waiting`, `running`, `peak_waiting`, `peak_running` | Current and peak queue sizes. `preemptions` counts interruptions, including repeats. |
 | `steps`, `mean_batch_size`, `max_batch_size` | Scheduling steps and the number of sequences selected per step |
 | `kv_usage`, `peak_kv_usage` | Fraction of physical KV blocks in use. The peak is sampled before completed requests release blocks. |
+| `cache.intra_batch_tokens` | Prompt tokens whose blocks another request will finish writing in the same step. |
+| `cache.inter_batch_tokens` | Prompt tokens reused from blocks committed in earlier steps, including blocks still in use. |
 | `cache.token_hit_rate`, `cache.request_hit_rate` | Reused prompt tokens / original prompt tokens, and requests with any hit / admitted requests. Only first admission counts. |
+
+Cache counts reflect reservations at first admission, including those in a
+subsequently cancelled batch. A retry keeps its original reservations.
+`cache.cached_tokens` includes both sources of reuse. In each request record,
+`cached_tokens = intra_batch_tokens + inter_batch_tokens`. To distinguish
+same-step sharing from previously computed KV, compare the two counts in the
+[three-request experiment](kv-cache.md). Neither count includes output tokens.
 
 For real inference, set `enable_metrics=True` to retain per-request details.
 Call `drain_request_metrics()` regularly to release completed records and their
@@ -94,7 +104,8 @@ Each profile's throughput uses the full trial duration.
 
 Combine `--slo-ttft-ms`, `--slo-tpot-ms` and `--slo-e2e-ms` as needed.
 A request passes when it meets **all** supplied limits, including equality.
-Single-token outputs skip the TPOT check. Divide `slo_passed` by completed
+For the comparison, measured times and limits are both rounded to the nearest
+nanosecond (six decimal places in milliseconds). Single-token outputs skip the TPOT check. Divide `slo_passed` by completed
 requests for `slo_attainment` or by seconds for `goodput_rps`. Without limits,
 all three fields are `null`. See [experiments](experiments.md) for paired comparisons.
 

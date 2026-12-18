@@ -23,6 +23,10 @@
 本步每个调度的 token 再增加 0.01 ms，空闲时直接推进到下次到达。可用它核对调度决策和计数。
 硬件吞吐和延迟需要用真实推理测量。
 
+`--json-output` 默认只写入新文件。如需替换已有报告，请在命令行显式传入 `--overwrite`。
+输入配置始终受保护，通过链接指向同一文件的路径也不能作为输出。
+`--dry-run` 会忽略配置中的 `json_output`。保存预览时，在命令行用 `--json-output` 单独指定计划文件。
+
 ## 回放固定长度的请求
 
 下面同时提交 32 个请求。每个提示有 513 个输入 token，每步预算只有 128，
@@ -34,7 +38,7 @@ python serving_bench.py --simulate --num-requests 32 --request-rate 0 \
     --random-input-len 513 --shared-prefix-len 512 --random-output-len 16 \
     --max-num-batched-tokens 128 --max-num-seqs 8 \
     --adaptive-batching --dynamic-chunked-prefill \
-    --record-steps --json-output /tmp/nanovllm-serving.json
+    --record-steps --json-output /tmp/nanovllm-prefix.json
 ```
 
 `--random-*-len` 指定固定长度，随机生成的是输入 token ID。
@@ -79,11 +83,26 @@ python serving_bench.py --simulate --num-requests 32 --warmup-requests 0 \
 - `--shared-prefix-len` 不能超过最短输入。
 - 输入和输出长度之和要在 `--max-model-len` 内。
   加权模式逐对检查，独立均匀分布则检查两侧最大长度之和。
-- 最长输入超过 `--max-num-batched-tokens` 时，使用 `--chunked-prefill` 或
-  `--dynamic-chunked-prefill`，后者会自动启用分块。
+- 每次压测都从空逻辑缓存开始，命令行按冷启动时可能出现的最长输入检查单步预算。
+  超过 `--max-num-batched-tokens` 时，请启用 `--chunked-prefill` 或 `--dynamic-chunked-prefill`。
 - 模拟默认使用 4096 个 KV 块。最大请求要满足
   `输入长度 + 输出长度 - 1 <= 256 * num_kvcache_blocks`。
   可以用 `--num-kvcache-blocks` 调整模拟时的缓存压力。
+
+## 回放原版压测输入
+
+默认生成器分开使用多条随机流，单靠相同种子无法复现提交 `357860a` 的输入。
+以下命令按原版默认设置回放提示词 token ID、目标输出长度和到达时间。
+
+```bash
+python bench.py --simulate --legacy-workload
+python serving_bench.py --simulate --legacy-workload
+```
+
+离线回放使用均匀分布，默认种子为 0。在线回放使用固定长度，默认种子为 100。
+即使设置 `--warmup-requests 0`，在线回放也会跳过原版 50 个预热提示词占用的随机数。
+在线各轮种子须在 32 位无符号整数范围内。两种回放都请省略 `--length-mix` 和共享前缀。
+回放保留当前的预热隔离与计时方式。比较历史吞吐量前，还需核对计时口径及硬件环境。
 
 ## 预热与正式测量
 
