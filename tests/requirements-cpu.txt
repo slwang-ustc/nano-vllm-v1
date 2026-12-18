@@ -1,0 +1,5 @@
+# Shared CPU test dependencies. Install the CPU-only PyTorch wheel separately.
+numpy==2.2.6
+xxhash==3.5.0
+PyYAML==6.0.3
+tqdm==4.67.1
