@@ -1,0 +1,147 @@
+"""Seeded CPU checks for scheduler progress, KV contents and block ownership."""
+from collections import Counter, defaultdict
+from random import Random
+from types import SimpleNamespace
+
+from nanovllm.engine.scheduler import Scheduler
+from nanovllm.engine.sequence import Sequence
+from nanovllm.sampling_params import SamplingParams
+
+
+def _workload(rng: Random):
+    # Keep the draw order stable for replay. Tiny blocks stress boundaries in
+    # the scheduler without imposing the GPU kernels' block-size constraints.
+    size = rng.choice((1, 2, 3, 5, 7, 16, 256, 512))
+    blocks = rng.randint(1, 14)
+    capacity = blocks * size
+    config = SimpleNamespace(
+        kvcache_block_size=size, num_kvcache_blocks=blocks, eos=-1,
+        max_num_seqs=rng.randint(1, 12), max_model_len=rng.randint(2, 2 * capacity + 2),
+        max_num_batched_tokens=rng.randint(1, 3 * size + 3),
+        chunked_prefill=rng.choice((True, False)),
+        dynamic_chunked_prefill=rng.choice((True, False)),
+        adaptive_batching=rng.choice((True, False)),
+    )
+    max_prompt = min(capacity, config.max_model_len - 1)
+    if not (config.chunked_prefill or config.dynamic_chunked_prefill):
+        max_prompt = min(max_prompt, config.max_num_batched_tokens)
+
+    prefix = [rng.randint(1, 4) for _ in range(config.max_model_len)]
+    arrivals = defaultdict(list)
+    for _ in range(rng.randint(1, 16)):
+        length = rng.randint(1, max_prompt)
+        outputs = rng.randint(1, min(10, capacity - length + 1, config.max_model_len - length))
+        shared = rng.randint(0, length // size) * size if rng.getrandbits(1) else length
+        prompt = prefix[:shared] + [rng.randint(1, 4) for _ in range(length - shared)]
+        arrivals[rng.randint(0, 5)].append((prompt, outputs))
+    return Scheduler(config), arrivals
+
+
+def _check_ownership(scheduler: Scheduler):
+    bm = scheduler.block_manager
+    refs = Counter(i for seq in scheduler.running for i in seq.block_table)
+    assert set(refs) == bm.used_block_ids, "active block set differs from sequence tables"
+    assert len(bm.free_block_ids) + len(refs) == len(bm.blocks), "duplicate or missing free block"
+    assert set(bm.free_block_ids) == set(range(len(bm.blocks))) - refs.keys(), "incorrect free list"
+    for i, block in enumerate(bm.blocks):
+        assert block.ref_count == refs[i], f"block {i} has incorrect reference count"
+    for key, i in bm.hash_to_block_id.items():
+        assert key >= 0 and bm.blocks[i].hash == key, f"stale prefix index for block {i}"
+
+
+def _check_batch(scheduler: Scheduler, batch: list[Sequence], memory: dict[int, list[int]]) -> tuple[int, int]:
+    assert batch and len(batch) == len(set(batch)), "empty batch or duplicate sequence"
+    assert set(batch) <= set(scheduler.running), "scheduled sequence missing from running queue"
+    assert len(scheduler.running) <= scheduler.max_num_seqs, "sequence limit exceeded"
+    work = sum(seq.num_new_tokens for seq in batch)
+    assert work <= scheduler.max_num_batched_tokens, "step token budget exceeded"
+    assert work == scheduler.last_decode_tokens + scheduler.last_prefill_tokens, "incorrect step totals"
+    assert scheduler.last_prefill_tokens <= scheduler.prefill_budget, "prefill budget exceeded"
+
+    # Each physical block remembers the entire history that produced its KV.
+    # Process writers in batch order so a consumer can only read an earlier row.
+    bm = scheduler.block_manager
+    size = bm.block_size
+    writes = set()
+    checks = 0
+    for seq in batch:
+        cached, end = seq.num_cached_tokens, seq.num_context_tokens
+        assert 0 <= cached < end <= len(seq), "invalid token range"
+        assert len(seq.block_table) == (end + size - 1) // size, "incorrect block table length"
+        for logical, physical in enumerate(seq.block_table):
+            start = logical * size
+            stop = min(start + size, end)
+            block = bm.blocks[physical]
+            if start < cached:
+                upto = min(stop, cached)
+                assert memory[physical][:upto] == seq.token_ids[:upto], f"stale KV in block {physical}"
+                checks += 1
+            if stop > cached:
+                assert physical not in writes, f"multiple writers to block {physical}"
+                writes.add(physical)
+                memory[physical] = seq.token_ids[:stop]
+            if stop - start == size:
+                assert block.token_ids == seq.token_ids[start:stop], f"incorrect tokens in block {physical}"
+                assert (block.hash != -1) != (block.pending_hash != -1), "invalid full block state"
+                assert (block.pending_hash != -1) == (physical in writes), "missing same-step writer"
+            else:
+                assert block.hash == block.pending_hash == -1, "indexed an incomplete block"
+                assert block.ref_count == 1, "shared an incomplete block"
+    return checks, work
+
+
+def _exercise(seed: int) -> dict[str, int]:
+    rng = Random(seed)
+    scheduler, arrivals = _workload(rng)
+    bm = scheduler.block_manager
+    expected_outputs = sum(count for group in arrivals.values() for _, count in group)
+    requests = []
+    memory = {}
+    steps = checks = work = sampled = 0
+    for turn in range(20_000):
+        for prompt, outputs in arrivals.pop(turn, []):
+            seq = Sequence(prompt, SamplingParams(max_tokens=outputs, ignore_eos=True))
+            scheduler.add(seq)
+            requests.append(seq)
+        if scheduler.is_finished():
+            if not arrivals:
+                break
+            continue
+
+        batch = scheduler.schedule()
+        _check_ownership(scheduler)
+        reads, tokens = _check_batch(scheduler, batch, memory)
+        checks += reads
+        work += tokens
+        indices = [i for i, seq in enumerate(batch) if seq.num_context_tokens == len(seq)]
+        sampled += len(indices)
+        scheduler.postprocess(batch, [rng.randint(1, 4) for _ in indices], indices)
+        _check_ownership(scheduler)
+        assert all(b.pending_hash == -1 for b in bm.blocks), "pending write after postprocess"
+        steps += 1
+    else:
+        raise AssertionError("scheduler did not finish in 20,000 turns")
+
+    assert not bm.used_block_ids, "blocks still in use after completion"
+    assert sampled == expected_outputs, "sample count differs from requested output lengths"
+    assert all(q.is_finished and q.num_completion_tokens == q.max_tokens for q in requests), "lost output"
+    stats = scheduler.cache_stats
+    assert stats["requests"] == len(requests), "incorrect request count"
+    assert scheduler.preemptions == sum(q.preemptions for q in requests), "incorrect preemption count"
+    assert stats["cached_tokens"] == sum(q.cached_prompt_tokens for q in requests), "incorrect reuse count"
+    assert stats["intra_batch_tokens"] == sum(q.intra_batch_tokens for q in requests), "incorrect sharing count"
+    return dict(requests=len(requests), steps=steps, checks=checks, preemptions=scheduler.preemptions,
+                shared=stats["intra_batch_tokens"], work=work)
+
+
+def run_state_checks(seeds: range) -> dict[str, int]:
+    """Check independent workloads and report the exact failing seed for replay."""
+    if not __debug__:
+        raise RuntimeError("State checks require Python assertions. Disable -O and PYTHONOPTIMIZE.")
+    totals = Counter()
+    for seed in seeds:
+        try:
+            totals.update(_exercise(seed))
+        except Exception as error:
+            raise AssertionError(f"State check failed for seed={seed}: {error}") from error
+    return dict(totals)
