@@ -70,7 +70,7 @@ The right group mixes 64 short, medium and long prompts. Throughput is measured
 in output tokens per second. Higher is better.
 
 <p align="center">
-  <img src="assets/engine-comparison/offline-throughput.png" width="720" alt="Offline throughput for uniform and mixed request lengths">
+  <img src="assets/engine-comparison/offline-throughput-en.png" width="720" alt="Offline throughput for uniform and mixed request lengths">
 </p>
 
 ### Poisson arrivals with 1,024 requests
@@ -84,13 +84,13 @@ Lower is better.
 <table>
   <tr><th width="50%">End-to-end latency</th><th width="50%">Time per output token</th></tr>
   <tr>
-    <td><img src="assets/engine-comparison/s3-e2e.png" alt="End-to-end latency under Poisson arrivals"></td>
-    <td><img src="assets/engine-comparison/s3-tpot.png" alt="Time per output token under Poisson arrivals"></td>
+    <td><img src="assets/engine-comparison/s3-e2e-en.png" alt="End-to-end latency under Poisson arrivals"></td>
+    <td><img src="assets/engine-comparison/s3-tpot-en.png" alt="Time per output token under Poisson arrivals"></td>
   </tr>
   <tr><th width="50%">Time to first token</th><th width="50%">Inter-token latency</th></tr>
   <tr>
-    <td><img src="assets/engine-comparison/s3-ttft.png" alt="Time to first token under Poisson arrivals"></td>
-    <td><img src="assets/engine-comparison/s3-itl.png" alt="Inter-token latency under Poisson arrivals"></td>
+    <td><img src="assets/engine-comparison/s3-ttft-en.png" alt="Time to first token under Poisson arrivals"></td>
+    <td><img src="assets/engine-comparison/s3-itl-en.png" alt="Inter-token latency under Poisson arrivals"></td>
   </tr>
 </table>
 
@@ -103,13 +103,13 @@ coincide. The longest pause is the largest gap between consecutive tokens in eac
 <table>
   <tr><th width="50%">End-to-end latency</th><th width="50%">Time per output token</th></tr>
   <tr>
-    <td><img src="assets/engine-comparison/s2-e2e.png" alt="End-to-end latency of the first 16 requests"></td>
-    <td><img src="assets/engine-comparison/s2-tpot.png" alt="Time per output token of the first 16 requests"></td>
+    <td><img src="assets/engine-comparison/s2-e2e-en.png" alt="End-to-end latency of the first 16 requests"></td>
+    <td><img src="assets/engine-comparison/s2-tpot-en.png" alt="Time per output token of the first 16 requests"></td>
   </tr>
   <tr><th width="50%">Time to first token</th><th width="50%">Longest pause</th></tr>
   <tr>
-    <td><img src="assets/engine-comparison/s2-ttft.png" alt="Time to first token of the first 16 requests"></td>
-    <td><img src="assets/engine-comparison/s2-max-itl.png" alt="Longest pause per first-wave request"></td>
+    <td><img src="assets/engine-comparison/s2-ttft-en.png" alt="Time to first token of the first 16 requests"></td>
+    <td><img src="assets/engine-comparison/s2-max-itl-en.png" alt="Longest pause per first-wave request"></td>
   </tr>
 </table>
 
