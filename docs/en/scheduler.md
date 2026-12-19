@@ -54,6 +54,11 @@ These are the [Python engine defaults](../../nanovllm/config.py). The
 | `adaptive_batching` | `False` | Adjust the admission limit |
 | `dynamic_chunked_prefill` | `False` | Adjust the prefill budget and enable chunking |
 
+The `static` policy in the [scheduling sweep](experiments.md) and the V1 side
+of the [engine comparison](engine-comparison.md) sets `chunked_prefill=True`
+and leaves both adaptive batching and dynamic chunked prefill off. To reproduce
+this policy with the Python defaults above, pass `chunked_prefill=True`.
+
 ### Adaptive batching
 
 For a hard limit `M = max_num_seqs`, the soft limit starts at
@@ -94,7 +99,9 @@ before enqueueing the batch. Admission checks actual matches again. If an
 expected prefix was evicted or never produced and no running request can
 supply it, the engine cancels that request and raises `PromptBudgetError`
 with its ID. Other queued requests can proceed on the next `step()`.
-A failed `generate()` also cancels its remaining queued prompts.
+When this error interrupts `generate()`, the call also cancels its own remaining
+queued prompts. A [retryable batch preparation failure](architecture.md#recovering-from-a-failed-step)
+preserves pending work for the next `step()`.
 
 The scheduler sizes each chunk from the token budget. If KV space cannot
 hold the planned chunk, a waiting request stays queued. A running request
@@ -105,8 +112,8 @@ to the front of the queue and prevents new admissions in that step.
 Replays reuse surviving prefixes. Without chunking, a replay waits for
 enough budget or for a running decode to complete a prefix. Only when the
 replay would otherwise stall an idle engine can it split a history longer
-than the full step budget. The [original scheduler tests](../../tests/test_original_scheduler.py)
-capture these scheduling decisions against commit `357860a`.
+than the full step budget. The [scheduler compatibility tests](../../tests/test_original_scheduler.py)
+use commit `357860a` of Nano-vLLM-v1 as their reference.
 
 Use `--record-steps` in the serving benchmark to compare `batch_limit`,
 `prefill_budget`, `prefill_tokens` and `decode_tokens`. See the

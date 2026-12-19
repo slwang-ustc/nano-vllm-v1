@@ -28,6 +28,23 @@ Unit tests work without Git history. Differential tests read the pinned sources 
 local Git objects and leave the checkout untouched. If a shallow clone lacks the
 reference, run `git fetch --unshallow`. Keep assertions enabled by omitting `python -O`.
 
+## Check workloads and reporting on CPU
+
+The [hardware test harness](../../tests/gpu/__main__.py) can list stages and replay
+the scheduler on CPU. The following commands need no checkpoint. The last command
+tests the [two-engine benchmark](engine-comparison.md) with synthetic measurements.
+
+```bash
+python -B -m tests.gpu plan
+python -B -m tests.gpu check --group prefix
+python -B -m tests.gpu check --group prefix --isolated
+python -B -m unittest tests.test_engine_compare tests.test_compare_worker tests.test_compare_report tests.test_compare_s3_report
+```
+
+`--isolated` replays each request separately with a full token budget. The checks
+cover scheduling, token accounting and report generation. Checking model logits
+and measuring GPU latency require separate runs on hardware.
+
 ## Quick and full runs
 
 [GitHub Actions](../../.github/workflows/cpu-tests.yml) runs unit tests on Python 3.10

@@ -39,8 +39,9 @@ contributes just one token. The whole trial schedules **515 prefill tokens**.
 The [scheduler](scheduler.md) counts each request at first admission only.
 Here `cached_tokens` totals 1,024 of 1,539 input tokens, and `request_hit_rate`
 is 2/3 (66.67%). Repeated lookups and readmission after preemption leave both
-counts unchanged. These are logical reuse counts. GPU numerical equivalence
-and performance remain on the [hardware checklist](architecture.md).
+counts unchanged. These are logical reuse counts. Run `python -B -m tests.gpu check --group prefix`
+on CPU to verify the `shared-1`, `shared-2` and `shared-3` scheduling traces.
+Comparing logits and measuring throughput require [hardware tests](architecture.md#validation).
 
 ## Why block boundaries matter
 
@@ -67,8 +68,9 @@ once the second half is scheduled to finish the block.
 1. **Look up.** The [block manager](../../nanovllm/engine/block_manager.py)
    hashes each complete block's token IDs together with the previous block's
    hash. It looks in the current batch's temporary index first, then in the
-   global index of committed blocks. It verifies token IDs and stops at the
-   first miss.
+   global index of committed blocks. At admission it verifies token IDs and
+   stops at the first miss. The earlier [budget check](scheduler.md#admission-failures-and-preemption)
+   may look past a gap to find how much prefix an earlier request must supply.
 2. **Reserve.** Pin matching blocks before taking free slots. An active hit
    increments the reference count. An idle hit also leaves the free queue.
    For `c` cached tokens and `n` tokens to process, the sequence needs

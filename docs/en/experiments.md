@@ -2,8 +2,10 @@
 
 **English** · [简体中文](../zh-CN/experiments.md) · [Project home](../../README.md)
 
-Choose a [workload](benchmark.md), then vary its settings and compare each
-policy to a baseline. Run the examples from the repository root.
+Choose a [workload](benchmark.md), then vary its settings and compare scheduling
+policies within Nano-vLLM-v1. Run the examples from the repository root.
+To benchmark upstream Nano-vLLM and this engine together, use the
+[single-GPU comparison guide](engine-comparison.md).
 
 ## Run the 32-trial CPU example
 
@@ -119,6 +121,13 @@ means lower P95 time to first token. A positive `output_tokens_per_s_delta_pct_m
 means higher output throughput. A P95 median summarizes per-trial P95 values.
 Missing or zero baselines and undefined [metrics](metrics.md) contribute no
 percentage. Empty statistics appear as JSON `null` or blank CSV fields.
+
+The `static` policy is the V1 baseline. Without `--ablation scheduling`, matrix
+trials use the label `single` and have no baseline pairs. The matrix includes
+`itl_p95_ms_median` but does not compute a paired ITL percentage.
+The separate [two-engine report](../../benchmarks/engine_compare/report.py) uses upstream Nano-vLLM
+as the baseline. A **positive** latency `reduction_pct` there means lower
+latency for V1. Offline `speedup` is V1 throughput divided by upstream throughput.
 
 After a restart, available GPU memory can change even with an identical plan.
 Compare `kv_blocks_total`, `effective_max_model_len` and `environment_id` in

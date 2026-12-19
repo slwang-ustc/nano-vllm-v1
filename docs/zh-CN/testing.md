@@ -25,6 +25,21 @@ python -m tests.differential
 不切换分支、不修改工作区。浅克隆缺少基准提交时，先执行 `git fetch --unshallow`。
 测试依赖断言，请勿使用 `python -O`。
 
+## 在 CPU 上检查用例和报告
+
+[硬件测试工具](../../tests/gpu/__main__.py)可以在 CPU 上列出阶段并回放调度。
+下列命令无需模型权重。最后一条用合成数据验证[双引擎对比工具](engine-comparison.md)。
+
+```bash
+python -B -m tests.gpu plan
+python -B -m tests.gpu check --group prefix
+python -B -m tests.gpu check --group prefix --isolated
+python -B -m unittest tests.test_engine_compare tests.test_compare_worker tests.test_compare_report tests.test_compare_s3_report
+```
+
+`--isolated` 将请求逐条拆开，使用完整 token 预算回放。上述检查覆盖调度、token 计数和报告生成。
+目标模型的 logits 对照和 GPU 延迟测量需另行实测。
+
 ## 快速与完整测试
 
 [GitHub Actions](../../.github/workflows/cpu-tests.yml) 在 Python 3.10 和 3.12 上分别运行单元测试。

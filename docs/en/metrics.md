@@ -64,6 +64,12 @@ to drain the queue. The offline benchmark times the whole `generate()` call,
 including final text decoding, while request latency ends at the last token.
 Both run in process and exclude model initialization and request warmup.
 
+The [single-GPU comparison](engine-comparison.md) records online token times
+for both engines through a shared [recorder](../../benchmarks/engine_compare/worker.py).
+It measures `submission_lag_ms` from the scheduled arrival until `add_request()`
+returns. A queued request can still wait for its first scheduled step. TTFT
+and end-to-end latency include both waits.
+
 ## System counters and cache reuse
 
 `llm.get_metrics()` returns a snapshot. The denominator for throughput is
@@ -101,6 +107,11 @@ The [report code](../../benchmarks/metrics.py) computes the mean and P50/P90/P95
 TPOT gives each eligible request one observation. ITL pools every token gap,
 so long outputs contribute more observations. Undefined values are excluded.
 Each profile's throughput uses the full trial duration.
+
+For example, suppose one request has a single 12 ms gap and a second has three
+2 ms gaps. Mean TPOT is `(12 + 2) / 2 = 7 ms`. Mean ITL is
+`(12 + 2 + 2 + 2) / 4 = 4.5 ms`. For a distribution of the longest pauses,
+take the largest gap per request before computing percentiles.
 
 Combine `--slo-ttft-ms`, `--slo-tpot-ms` and `--slo-e2e-ms` as needed.
 A request passes when it meets **all** supplied limits, including equality.

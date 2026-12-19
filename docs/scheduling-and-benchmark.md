@@ -13,3 +13,4 @@ The original design notes are now organized by topic. Choose a language below.
 | [Block allocation, cache hits and eviction](en/kv-cache.md) | [块分配、缓存命中与回收](zh-CN/kv-cache.md) |
 | [Request and system metrics](en/metrics.md) | [请求级与系统级指标](zh-CN/metrics.md) |
 | [CPU benchmark examples](en/benchmark.md) | [CPU 模拟压测示例](zh-CN/benchmark.md) |
+| [Compare Nano-vLLM and Nano-vLLM-v1 on one GPU](en/engine-comparison.md) | [Nano-vLLM 与 Nano-vLLM-v1 单卡对比](zh-CN/engine-comparison.md) |

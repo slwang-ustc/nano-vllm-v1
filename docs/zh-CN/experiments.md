@@ -3,7 +3,8 @@
 [English](../en/experiments.md) · **简体中文** · [项目首页](../../README.zh-CN.md)
 
 先按[单次压测指南](benchmark.md)选好负载。实验矩阵可以改变一项或多项配置，
-重复运行各组实验，并按轮次与基线配对比较。以下命令均在仓库根目录运行。
+重复运行各组实验，按轮次比较 Nano-vLLM-v1 的不同调度策略。以下命令均在仓库根目录运行。
+对比 Nano-vLLM 原版与当前引擎时，请使用[单卡对比指南](engine-comparison.md)。
 
 ## 运行 32 次 CPU 模拟实验
 
@@ -114,6 +115,11 @@ python serving_bench.py --model /path/to/Qwen3-14B --dry-run \
 `output_tokens_per_s_delta_pct_median` 为正值表示输出吞吐提高。
 P95 的中位数取自每轮各自的 P95。基线缺失、基线为零或[指标](metrics.md)无定义时，
 该项不参与百分比计算。空统计量在 JSON 中为 `null`，在 CSV 中留空。
+
+策略消融的基线是 V1 的 `static` 策略。未指定 `--ablation scheduling` 时，
+策略标为 `single`，没有基线配对。矩阵提供 `itl_p95_ms_median`，不计算 ITL 的配对变化率。
+独立的[双引擎报告](../../benchmarks/engine_compare/report.py)以 Nano-vLLM 原版为基线，
+延迟降幅 `reduction_pct` 为**正值**表示 V1 延迟更低，离线吞吐倍率 `speedup` 为 V1 吞吐量除以原版吞吐量。
 
 即使计划相同，重启后的可用显存也可能变化。请检查 `runs.csv` 中的实际 KV 块数
 `kv_blocks_total`、有效上下文上限 `effective_max_model_len` 和环境标识 `environment_id`。

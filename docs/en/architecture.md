@@ -113,9 +113,11 @@ vocabulary size and the sharded linear dimensions.
   Large messages can exceed 1 MiB. The pipe deadline does not interrupt a
   running GPU kernel or NCCL collective.
 - **Attention.** [Triton writes KV](../../nanovllm/layers/attention.py) to the
-  selected slots. Prefill and mixed batches use variable-length FlashAttention.
-  Eligible pure decode batches can replay a captured graph. Padded rows have
-  slot `-1` so they skip KV writes.
+  selected slots. All eager batches, including pure decode, use variable-length
+  FlashAttention. CUDA Graph replay uses `flash_attn_with_kvcache` and requires
+  a block table, a captured batch size large enough for the batch and exactly
+  one decode token per row. A one-token prompt still counts as prefill.
+  Padded rows have slot `-1` so they skip KV writes.
 - **Sampling.** All ranks skip the language model head when there are no
   eligible rows. Otherwise they compute their vocabulary shards and gather
   logits on rank 0 for sampling. Call `exit()` to release workers and pipes.
@@ -141,14 +143,20 @@ python -m unittest discover -s tests -v
 ```
 
 CPU tests cover scheduling, cache ownership, metric calculations, pipe messages
-larger than 1 MiB and [experiment recovery](experiments.md). The following
-hardware checks remain pending. Use a fixed token history when comparing logits,
-since stochastic sampling can change later inputs.
+larger than 1 MiB and [experiment recovery](experiments.md). The table below is
+a hardware checklist. Use a fixed token history when comparing logits, since
+stochastic sampling can change later inputs.
+
+Run `python -B -m tests.gpu plan` to list the [GPU test stages](../../tests/gpu/plan.py)
+without accessing a device. The launcher selects one, two or four physical GPUs
+from indices 0–3, subject to stage restrictions. The `prefix` stage runs on one
+GPU. The `tp` stage compares a subset of cases at TP2 or TP4 against TP1.
+TP8 and the long-history workloads below require separate experiments.
 
 | Hardware check | What to verify |
 |---|---|
 | Single GPU, eager execution | Compare chunked and full prefill logits for 300 tokens with a 128-token budget, 1025 with 1024, and mixed prompts of lengths 1 and 300 with 256. |
-| Prefix reuse at TP 1, 2 and 8 | Compare logits for 513-token prompts sharing 512 tokens across the same step and separate steps against independent cold runs. Verify all block references are released. |
+| Prefix reuse | Compare logits for 513-token prompts sharing 512 tokens across the same step and separate steps against independent cold runs. Verify all block references are released. |
 | TP 2 and 8 with long histories | Decode 512 sequences of length 1024 and 128 of length 4096. Check rank agreement, peak memory and IPC cost. |
 | CUDA Graphs | Compare pure decode against eager execution, including padded batches. Check that prefill and mixed batches follow the eager path. |
 | Worker lifecycle | Repeat startup and shutdown, including a controlled worker failure. Check that the port, pipes and process group are released. |

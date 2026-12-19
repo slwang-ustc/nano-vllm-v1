@@ -3,7 +3,8 @@
 [English](../en/benchmark.md) · **简体中文** · [项目首页](../../README.zh-CN.md)
 
 要测量一整批请求的处理时间，可以用离线压测。要观察生成期间陆续到达的请求如何排队，可以用在线压测。
-两个入口都在引擎进程内执行，计时范围不含 HTTP 和网络延迟。
+两个入口都在 Nano-vLLM-v1 引擎进程内执行，计时范围不含 HTTP 和网络延迟。
+要让 Nano-vLLM 原版和 V1 回放相同的请求，请参阅[单卡对比指南](engine-comparison.md)。
 
 ## 选择入口
 
@@ -89,10 +90,11 @@ python serving_bench.py --simulate --num-requests 32 --warmup-requests 0 \
   `输入长度 + 输出长度 - 1 <= 256 * num_kvcache_blocks`。
   可以用 `--num-kvcache-blocks` 调整模拟时的缓存压力。
 
-## 回放原版压测输入
+## 回放历史压测输入
 
-默认生成器分开使用多条随机流，单靠相同种子无法复现提交 `357860a` 的输入。
-以下命令按原版默认设置回放提示词 token ID、目标输出长度和到达时间。
+`--legacy-workload` 在当前调度器上回放本仓库提交 `357860a` 的输入。
+默认生成器分开使用多条随机流，单靠相同种子无法复现这些输入。
+以下命令按当时的默认设置回放提示词 token ID、目标输出长度和到达时间。
 
 ```bash
 python bench.py --simulate --legacy-workload

@@ -4,7 +4,9 @@
 
 Use the offline benchmark to time a complete batch. Use the serving benchmark
 to see how requests queue when they arrive during generation. Both run inside
-the engine process and exclude HTTP and network latency.
+the Nano-vLLM-v1 process and exclude HTTP and network latency.
+To run upstream Nano-vLLM and V1 on matching inputs, follow
+the [single-GPU comparison guide](engine-comparison.md).
 
 ## Choose an entry point
 
@@ -101,8 +103,9 @@ changes. The runner checks every input and output length before reporting.
 
 ## Replay the original benchmark inputs
 
-The default generator separates random streams, so matching the seed alone
-does not reproduce the inputs from commit `357860a`. To replay the old
+`--legacy-workload` replays inputs from commit `357860a` of this repository
+using today's scheduler. The default generator separates random streams, so
+matching the seed alone does not reproduce those inputs. To replay the old
 prompt IDs, output targets and arrival times with the original defaults, run
 
 ```bash
