@@ -120,8 +120,15 @@ class EngineCompareTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed"):
                     run._check_inputs({**data, **changes}, "A")
 
+    def test_report_command_forwards_chart_language(self):
+        with patch("benchmarks.engine_compare.__main__.collect", return_value=[1]), \
+                patch("benchmarks.engine_compare.report.build_report") as build:
+            main(["report", "--input-dir", "source", "--output-dir", "charts", "--chart-language", "en"])
+            build.assert_called_once_with([1], Path("charts"), chart_language="en")
+
     def test_report_recovers_after_interrupted_publication(self):
-        def build(rows, path):
+        def build(rows, path, *, chart_language):
+            self.assertEqual(chart_language, "en")
             path.mkdir()
             run.write(path / "summary.json", rows)
 
@@ -130,9 +137,9 @@ class EngineCompareTests(unittest.TestCase):
             out = Path(tmp)
             (out / "report").mkdir()
             run.write(out / "report" / "summary.json", [1])
-            run.publish_report([1], out)
+            run.publish_report([1], out, chart_language="en")
             self.assertIn("report/summary.json", (out / "SHA256SUMS").read_text())
-            run.publish_report([1], out)
+            run.publish_report([1], out, chart_language="en")
             with self.assertRaisesRegex(ValueError, "differs"):
-                run.publish_report([2], out)
+                run.publish_report([2], out, chart_language="en")
             self.assertEqual(run.read(out / "report" / "summary.json"), [1])

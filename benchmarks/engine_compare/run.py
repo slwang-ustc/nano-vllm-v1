@@ -247,13 +247,13 @@ def collect(output, *, execute=False, pilot_only=False):
     return rows
 
 
-def publish_report(rows, output):
+def publish_report(rows, output, *, chart_language="zh-CN"):
     from .report import build_report
 
     target = output / "report"
     with TemporaryDirectory(dir=output) as tmp:
         staged = Path(tmp) / "report"
-        build_report(rows, staged)
+        build_report(rows, staged, chart_language=chart_language)
         if target.exists():
             # Recovery after a complete report was published but before checksums.
             files = {p.name: p.read_bytes() for p in staged.iterdir()}
@@ -290,4 +290,4 @@ def run(args):
             write(output / "manifest.json", manifest)
         rows = collect(output, execute=True, pilot_only=args.pilot_only)
         if rows:
-            publish_report(rows, output)
+            publish_report(rows, output, chart_language=args.chart_language)

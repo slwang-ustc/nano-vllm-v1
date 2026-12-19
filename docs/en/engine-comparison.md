@@ -114,6 +114,10 @@ The report uses grouped vertical bar charts with both engines side by side.
 The default suite produces 10 charts. One shows D1 and D2 output throughput in tokens/s,
 four show S1 latencies and five show S2 latencies. S3 produces four separate latency charts.
 
+Both `run` and `report` default to Chinese labels (`--chart-language zh-CN`).
+Use `--chart-language en` for English labels and filenames ending in `-en.svg`.
+The language affects only the charts. Keep the same language when resuming a run.
+
 Each latency chart shows **Mean, P50, P95 and P99** on the horizontal axis and milliseconds
 on the vertical axis. For each engine, the tool computes these four statistics separately
 within each round, then takes the median of each statistic across the four rounds.
@@ -143,30 +147,42 @@ S3 also reports `stalled_requests_pct`, the percentage of requests with at least
 
 The experiment directory contains the manifest, shared workloads, process logs,
 per-request records and checksums. The `report/` subdirectory holds individual trials,
-paired statistics, summaries and SVG charts. These outputs stay local. The README uses
-nine PNG copies in [assets/engine-comparison](../../assets/engine-comparison/).
+paired statistics, summaries and SVG charts. These outputs stay local. Each README uses
+nine PNGs in [assets/engine-comparison](../../assets/engine-comparison/). The English
+files have the same names as their Chinese counterparts with an added `-en` suffix.
 Set `run_dir` to the suite directory containing `manifest.json` and `SHA256SUMS` to verify it on CPU.
 The `report` command reads the suite from the manifest. Use a new `--output-dir`
 each time you generate a report.
 
 ```bash
 (cd "$run_dir" && sha256sum -c SHA256SUMS) &&
-python -B -m benchmarks.engine_compare report --input-dir "$run_dir" \
+python -B -m benchmarks.engine_compare report --input-dir "$run_dir" --chart-language en \
     --output-dir "${run_dir}-review-$(date +%Y%m%d-%H%M%S)"
 ```
 
 ## Export the README charts
 
 After running the [README commands](../../README.md#reproduce-the-comparison), use their
-`$out` directory containing both `standard/` and `s3/`. The following Bash loop exports
-the nine selected charts to a local `png/` directory. It requires `gdk-pixbuf-thumbnailer`
-with SVG support and a Chinese font such as Noto Sans CJK SC.
+`$out` directory containing both `standard/` and `s3/`. The Bash commands below regenerate
+English charts on CPU from the same measurements and export the nine selected PNGs.
+They require `gdk-pixbuf-thumbnailer` with SVG support and a font such as Arial.
+The original reports and their checksums remain unchanged.
 
 ```bash
-mkdir -p "$out/png"
-for svg in "$out"/standard/report/{offline-throughput,s2-e2e,s2-tpot,s2-ttft,s2-max-itl}.svg \
-           "$out"/s3/report/s3-{e2e,tpot,ttft,itl}.svg; do
-    name=$(basename "$svg" .svg)
-    gdk-pixbuf-thumbnailer -s 1200 "$svg" "$out/png/$name.png" || break
-done
+(
+    set -eu
+    charts=$(mktemp -d "$out/english-XXXXXXXX")
+    for suite in standard s3; do
+        (cd "$out/$suite" && sha256sum -c SHA256SUMS)
+        python -B -m benchmarks.engine_compare report --chart-language en \
+            --input-dir "$out/$suite" --output-dir "$charts/$suite"
+    done
+    mkdir "$charts/png"
+    for svg in "$charts"/standard/{offline-throughput,s2-e2e,s2-tpot,s2-ttft,s2-max-itl}-en.svg \
+               "$charts"/s3/s3-{e2e,tpot,ttft,itl}-en.svg; do
+        name=$(basename "$svg" .svg)
+        gdk-pixbuf-thumbnailer -s 1200 "$svg" "$charts/png/$name.png"
+    done
+    echo "$charts/png"
+)
 ```

@@ -16,6 +16,36 @@ STATS = ("mean", "p50", "p95", "p99")
 class ChartChecks:
     """Check the visible labels and match every bar to the reported four-round median."""
 
+    def test_english_charts_preserve_statistics_and_bar_values(self):
+        def bars(svg):
+            return [(b.get("data-key"), b.get("data-value")) for b in svg.findall(".//{*}rect[@data-key]")]
+
+        rows = [dict(self.rows[0], compile_count=1), *self.rows[1:]]
+        zh, en = self.output / "zh", self.output / "en"
+        report = build_report(rows, zh)
+        self.assertEqual(build_report(rows, en, chart_language="en"), report)
+        expected = {"summary.json", "trials.csv", "pairs.csv"}
+        for name in expected:
+            self.assertEqual((en / name).read_bytes(), (zh / name).read_bytes())
+        for source in zh.glob("*.svg"):
+            name = source.stem + "-en.svg"
+            expected.add(name)
+            with self.subTest(chart=name):
+                original = ElementTree.parse(source)
+                chart = ElementTree.parse(en / name)
+                self.assertEqual(bars(chart), bars(original))
+                labels = [node.text for node in chart.findall(".//{*}text")]
+                text = " ".join(labels)
+                self.assertNotRegex(" ".join(chart.getroot().itertext()), r"[\u4e00-\u9fff]|\b[SD]\d+\b")
+                self.assertIn("Test GPU & Co", text)
+                self.assertEqual("Compilation" in text, "编译" in "".join(original.getroot().itertext()))
+                offline = name.startswith("offline")
+                self.assertTrue(labels[0].endswith("(higher is better)" if offline else "(lower is better)"))
+                axis = (["Uniform random lengths", "Mixed prompt lengths"] if offline
+                        else ["Mean", "P50", "P95", "P99"])
+                self.assertEqual([label for label in labels if label in axis], axis)
+        self.assertEqual({p.name for p in en.iterdir()}, expected)
+
     def assert_distribution(self, metrics, name, values, engine="A"):
         for stat, expected in zip(STATS, values, strict=True):
             key = f"{name}_{stat}_ms"

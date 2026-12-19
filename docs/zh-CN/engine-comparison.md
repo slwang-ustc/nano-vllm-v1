@@ -95,6 +95,9 @@ S1 使用 128 条请求校准，取较低吞吐量的 80% 作为共同到达率�
 报告使用分组纵向柱状图，每组并排展示两个引擎。默认套件共 10 张图，D1 和 D2 在同一张图中比较
 输出吞吐量（token/秒），S1 有 4 张延迟图，S2 有 5 张。S3 单独生成 4 张延迟图。
 
+`run` 和 `report` 默认生成中文图（`--chart-language zh-CN`）。加上 `--chart-language en`
+可生成文件名以 `-en.svg` 结尾的英文图。语言只影响图表，续跑时请保持与原运行相同的语言。
+
 每张延迟图横轴依次为 **平均、P50、P95、P99**，纵轴为毫秒。每个引擎先在每一轮内分别计算
 均值及三个百分位数，再对各统计量取四轮中位数。离线吞吐量也取各引擎四轮的中位数。
 
@@ -119,7 +122,9 @@ P25、中位数、P75。离线吞吐倍率为 `B/A`，延迟降幅为 `100 × (A
 
 实验输出目录包含清单、共享请求文件、进程日志、逐请求明细和校验和。
 `report/` 保存逐轮数据、配对统计、汇总和 SVG 图表。这些输出均保留在本机。
-首页使用的 9 张 PNG 副本存放在 [assets/engine-comparison](../../assets/engine-comparison/)。
+中英文首页各使用 [assets/engine-comparison](../../assets/engine-comparison/) 中对应的 9 张 PNG。
+中文图保留原文件名，英文图用 `-en.png` 后缀。可按[英文导出步骤](../en/engine-comparison.md#export-the-readme-charts)
+在 CPU 上用同一批测量记录生成英文图。
 将 `run_dir` 设为含 `manifest.json` 和 `SHA256SUMS` 的单套件目录，在 CPU 上核验并生成报告。
 `report` 从实验清单识别套件，每次出图请使用新的 `--output-dir`。
 

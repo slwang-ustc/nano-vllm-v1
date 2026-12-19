@@ -3,6 +3,7 @@ from argparse import ArgumentParser
 import json
 from pathlib import Path
 
+from .charts import CHART_LANGUAGES
 from .run import collect, preflight, run
 from .workloads import SEEDS, SUITES, pilot, round_cases
 
@@ -25,6 +26,9 @@ def main(argv=None):
     report = commands.add_parser("report", help="Verify and re-aggregate completed pairs on CPU")
     report.add_argument("--input-dir", required=True, type=Path)
     report.add_argument("--output-dir", required=True, type=Path)
+    for cmd in (trial, report):
+        cmd.add_argument("--chart-language", choices=CHART_LANGUAGES, default="zh-CN",
+                         help="SVG labels (default: zh-CN). English filenames end in -en.svg.")
     args = parser.parse_args(argv)
     if args.command == "plan":
         manifest = preflight(args.baseline_repo, args.model, args.suite)
@@ -39,7 +43,7 @@ def main(argv=None):
         run(args)
     else:
         from .report import build_report
-        build_report(collect(args.input_dir.resolve()), args.output_dir)
+        build_report(collect(args.input_dir.resolve()), args.output_dir, chart_language=args.chart_language)
 
 
 if __name__ == "__main__":

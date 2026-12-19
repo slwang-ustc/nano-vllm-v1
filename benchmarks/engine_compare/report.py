@@ -185,7 +185,7 @@ def _write_csv(path, rows):
         writer.writerows(rows)
 
 
-def build_report(rows, output: Path):
+def build_report(rows, output: Path, *, chart_language="zh-CN"):
     """Validate the full four-case suite or a separate set of S3 pairs before writing."""
     rows = list(rows)
     scenarios = S3_METRICS if rows and rows[0]["case"] == "S3" else METRICS
@@ -199,7 +199,7 @@ def build_report(rows, output: Path):
     if "S3" in cases:
         count, _, tokens = TOTALS["S3"]
         report.update(stall_threshold_ms=STALL_MS, itl_count_per_run=tokens - count)
-    charts = grouped_charts(report)
+    charts = grouped_charts(report, chart_language=chart_language)
     output.mkdir(parents=True, exist_ok=True)
     for name in ("summary.json", "trials.csv", "pairs.csv", *charts):
         if (output / name).exists() or (output / name).is_symlink():
