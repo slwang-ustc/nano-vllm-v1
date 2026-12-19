@@ -50,6 +50,87 @@ Suppose one request is decoding when a 300-token prompt arrives with no cached
 prefix. Given a 256-token budget, Nano-vLLM prefills 256 tokens and defers decode.
 With static chunking enabled, Nano-vLLM-v1 decodes one token and prefills 255 in the same step.
 
+## Single-GPU performance
+
+We replayed identical requests on **Nano-vLLM** (blue, `bb823b3`) and **Nano-vLLM-v1**
+(orange, `665cfc7`) using Qwen3-14B in BF16 on one NVIDIA A100 80GB PCIe.
+Both engines ran in eager mode with CUDA Graphs disabled.
+
+Nano-vLLM-v1 used the **`static` scheduling policy** throughout. Each step scheduled
+decode first, then used the remaining token budget for chunked prefill. Adaptive
+batching and dynamic chunked prefill were disabled.
+
+Each bar shows the median of four runs. The online tests replay arrivals in process,
+excluding HTTP overhead.
+
+### Offline throughput
+
+The left group covers 256 requests with uniformly sampled input and output lengths.
+The right group mixes 64 short, medium and long prompts. Throughput is measured
+in output tokens per second. Higher is better.
+
+<p align="center">
+  <img src="assets/engine-comparison/offline-throughput.png" width="720" alt="Offline throughput for uniform and mixed request lengths">
+</p>
+
+### Poisson arrivals with 1,024 requests
+
+At the same arrival rate, Nano-vLLM-v1 had lower **end-to-end latency**,
+**time per output token (TPOT)** and **inter-token latency (ITL)** than Nano-vLLM.
+Time to first token (TTFT) was higher. These results held for all four statistics
+shown from left to right (mean, P50, P95 and P99). All latencies are in milliseconds.
+Lower is better.
+
+<table>
+  <tr><th width="50%">End-to-end latency</th><th width="50%">Time per output token</th></tr>
+  <tr>
+    <td><img src="assets/engine-comparison/s3-e2e.png" alt="End-to-end latency under Poisson arrivals"></td>
+    <td><img src="assets/engine-comparison/s3-tpot.png" alt="Time per output token under Poisson arrivals"></td>
+  </tr>
+  <tr><th width="50%">Time to first token</th><th width="50%">Inter-token latency</th></tr>
+  <tr>
+    <td><img src="assets/engine-comparison/s3-ttft.png" alt="Time to first token under Poisson arrivals"></td>
+    <td><img src="assets/engine-comparison/s3-itl.png" alt="Inter-token latency under Poisson arrivals"></td>
+  </tr>
+</table>
+
+### A burst of long prompts during decode
+
+Eight long prompts arrived 500 ms after the first 16 requests. The charts cover
+only those 16 requests. They emitted tokens in lockstep, so the four statistics
+coincide. The longest pause is the largest gap between consecutive tokens in each request.
+
+<table>
+  <tr><th width="50%">End-to-end latency</th><th width="50%">Time per output token</th></tr>
+  <tr>
+    <td><img src="assets/engine-comparison/s2-e2e.png" alt="End-to-end latency of the first 16 requests"></td>
+    <td><img src="assets/engine-comparison/s2-tpot.png" alt="Time per output token of the first 16 requests"></td>
+  </tr>
+  <tr><th width="50%">Time to first token</th><th width="50%">Longest pause</th></tr>
+  <tr>
+    <td><img src="assets/engine-comparison/s2-ttft.png" alt="Time to first token of the first 16 requests"></td>
+    <td><img src="assets/engine-comparison/s2-max-itl.png" alt="Longest pause per first-wave request"></td>
+  </tr>
+</table>
+
+### Reproduce the comparison
+
+Follow the [setup guide](docs/en/engine-comparison.md). Set `NANO_VLLM_REPO` to the
+upstream checkout, `QWEN3_MODEL` to the local checkpoint and `GPU_INDEX` to an idle GPU.
+From the V1 repository root, run both suites in the same Python environment.
+
+```bash
+out="benchmarks/results/nano-vllm-vs-v1/$(date +%Y%m%d-%H%M%S)"
+for suite in standard s3; do
+    python -B -m benchmarks.engine_compare run --suite "$suite" \
+        --baseline-repo "$NANO_VLLM_REPO" --model "$QWEN3_MODEL" \
+        --gpu "$GPU_INDEX" --output-dir "$out/$suite" || break
+done
+```
+
+The offline and burst charts are in `$out/standard/report/`. The 1,024-request charts
+are in `$out/s3/report/`. See [how to export the SVG charts as PNGs](docs/en/engine-comparison.md#export-the-readme-charts).
+
 ## Architecture
 
 ```mermaid
@@ -155,6 +236,7 @@ KV cache reuse, then show how to measure their effects on throughput and latency
 | [Scheduler](docs/en/scheduler.md) | Tune admission, token budgets and preemption. |
 | [KV cache](docs/en/kv-cache.md) | Trace block reuse and reproduce a prefix cache hit. |
 | [Benchmarks](docs/en/benchmark.md) | Run offline batches or replay arrivals in process. |
+| [Single-GPU comparison](docs/en/engine-comparison.md) | Reproduce the Nano-vLLM comparison, verify paired runs and export charts. |
 | [Metrics](docs/en/metrics.md) | Interpret latency, throughput, goodput and cache statistics. |
 | [Experiments](docs/en/experiments.md) | Compare policies, sweep settings and resume a run. |
 | [CPU tests](docs/en/testing.md) | Replay scheduling decisions and reproduce a failing test case. |

@@ -46,6 +46,80 @@ Nano-vLLM-v1 是一个帮助开发者学习大语言模型推理原理的轻量�
 假设每步预算为 256 个 token，Nano-vLLM 会先预填充 256 个 token，推迟解码。
 Nano-vLLM-v1 开启静态分块后，同一步可以解码 1 个 token，并预填充 255 个 token。
 
+## 单卡性能对比
+
+在同一张 NVIDIA A100 80GB PCIe 上，**Nano-vLLM**（蓝色，`bb823b3`）和 **Nano-vLLM-v1**
+（橙色，`665cfc7`）使用 Qwen3-14B BF16 回放相同请求。两端均采用 eager 模式，关闭 CUDA Graph。
+
+Nano-vLLM-v1 在所有场景中均采用 **`static` 静态调度策略**。每步优先安排解码，再用剩余的 token
+预算执行分块预填充。自适应批处理和动态分块预填充均已关闭。
+
+每根柱子展示四次测量的中位数。在线测试在进程内回放请求，不含 HTTP 开销。
+
+### 离线吞吐量
+
+左侧为 256 条输入和输出长度均匀随机的请求，右侧为 64 条短、中、长输入混合的请求。
+纵轴为每秒输出的 token 数，越高越好。
+
+<p align="center">
+  <img src="assets/engine-comparison/offline-throughput.png" width="720" alt="均匀随机长度和长短混合两组请求的离线输出吞吐量">
+</p>
+
+### 泊松到达的 1,024 条请求
+
+在相同到达率下，Nano-vLLM-v1 的**端到端延迟**、**每个输出 token 的平均耗时**（TPOT）
+和**相邻 token 间隔**（ITL）均低于 Nano-vLLM，首 token 延迟（TTFT）更高。
+这一结果在平均值、P50、P95 和 P99 上均成立。图中从左到右依次展示这四项统计量，单位为毫秒，越低越好。
+
+<table>
+  <tr><th width="50%">端到端延迟</th><th width="50%">每个输出 token 的平均耗时</th></tr>
+  <tr>
+    <td><img src="assets/engine-comparison/s3-e2e.png" alt="泊松到达时的端到端延迟"></td>
+    <td><img src="assets/engine-comparison/s3-tpot.png" alt="泊松到达时的 TPOT"></td>
+  </tr>
+  <tr><th width="50%">首 token 延迟</th><th width="50%">相邻 token 间隔</th></tr>
+  <tr>
+    <td><img src="assets/engine-comparison/s3-ttft.png" alt="泊松到达时的首 token 延迟"></td>
+    <td><img src="assets/engine-comparison/s3-itl.png" alt="泊松到达时的相邻 token 间隔"></td>
+  </tr>
+</table>
+
+### 解码期间突发长输入
+
+首批 16 条请求到达 500 毫秒后，追加 8 条长输入。下图只统计首批 16 条请求。
+它们同步输出 token，因此各图中的平均值和三个百分位数相同。最长停顿取每条请求内最大的相邻 token 间隔。
+
+<table>
+  <tr><th width="50%">端到端延迟</th><th width="50%">每个输出 token 的平均耗时</th></tr>
+  <tr>
+    <td><img src="assets/engine-comparison/s2-e2e.png" alt="已有请求的端到端延迟"></td>
+    <td><img src="assets/engine-comparison/s2-tpot.png" alt="已有请求的 TPOT"></td>
+  </tr>
+  <tr><th width="50%">首 token 延迟</th><th width="50%">最长停顿</th></tr>
+  <tr>
+    <td><img src="assets/engine-comparison/s2-ttft.png" alt="已有请求的首 token 延迟"></td>
+    <td><img src="assets/engine-comparison/s2-max-itl.png" alt="每条已有请求的最长停顿"></td>
+  </tr>
+</table>
+
+### 复现性能对比
+
+按[环境准备指南](docs/zh-CN/engine-comparison.md)配置依赖。将 `NANO_VLLM_REPO` 设为原版仓库路径，
+`QWEN3_MODEL` 设为本地模型目录，`GPU_INDEX` 设为空闲显卡编号。
+在 V1 仓库根目录用同一 Python 环境依次运行两个套件。
+
+```bash
+out="benchmarks/results/nano-vllm-vs-v1/$(date +%Y%m%d-%H%M%S)"
+for suite in standard s3; do
+    python -B -m benchmarks.engine_compare run --suite "$suite" \
+        --baseline-repo "$NANO_VLLM_REPO" --model "$QWEN3_MODEL" \
+        --gpu "$GPU_INDEX" --output-dir "$out/$suite" || break
+done
+```
+
+离线和双波突发图保存在 `$out/standard/report/`，1,024 条请求的泊松到达图保存在 `$out/s3/report/`。
+将 SVG 转成 PNG 的命令见[导出首页图表](docs/zh-CN/engine-comparison.md#导出首页图表)。
+
 ## 整体架构
 
 ```mermaid
@@ -147,6 +221,7 @@ python serving_bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --en
 | [调度器](docs/zh-CN/scheduler.md) | 理解请求准入、token 预算和抢占重算。 |
 | [KV 缓存](docs/zh-CN/kv-cache.md) | 跟踪缓存块的复用过程，复现前缀命中。 |
 | [性能测试](docs/zh-CN/benchmark.md) | 运行离线批量推理，或在进程内模拟在线请求到达。 |
+| [单卡性能对比](docs/zh-CN/engine-comparison.md) | 复现 Nano-vLLM 与 V1 的对比实验，核对配对结果并导出图表。 |
 | [性能指标](docs/zh-CN/metrics.md) | 解读延迟、吞吐量、有效吞吐量和缓存统计。 |
 | [对照实验](docs/zh-CN/experiments.md) | 比较调度策略、扫描多组参数并恢复中断的实验。 |
 | [CPU 测试](docs/zh-CN/testing.md) | 对照原版调度轨迹，按种子复现回归问题。 |
