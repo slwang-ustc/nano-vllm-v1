@@ -26,6 +26,50 @@ class DifferentialTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "KV cache"):
                 scheduler.compare(None, "static", 0)
 
+    def test_capacity_truncation_requires_a_failed_reference(self):
+        # Seed 552 fills a single 256-token block and requests eight samples.
+        with patch.object(scheduler, "_reference_trace", return_value=None):
+            self.assertEqual(scheduler.compare(None, "static", 552), "truncated_capacity")
+        with patch.object(scheduler, "_reference_trace", return_value=[]):
+            with self.assertRaisesRegex(AssertionError, "previously completed requests truncated"):
+                scheduler.compare(None, "static", 552)
+
+    def test_capacity_truncation_requires_the_observed_reason(self):
+        postprocess = scheduler.Scheduler.postprocess
+
+        def mislabel(engine, batch, outputs, indices):
+            postprocess(engine, batch, outputs, indices)
+            batch[0].finish_reason = "max_tokens"
+
+        with patch.object(scheduler, "_reference_trace", return_value=None), \
+                patch.object(scheduler.Scheduler, "postprocess", mislabel):
+            with self.assertRaisesRegex(AssertionError, "expected kv_capacity"):
+                scheduler.compare(None, "static", 552)
+
+    def test_capacity_rejection_must_match_the_offending_request(self):
+        cfg, requests = scheduler.static(552)
+        requests.append(scheduler.Request(0, 257, 1, 1))
+        with patch.object(scheduler, "_reference_trace", return_value=None), \
+                patch.dict(scheduler.CASES, static=lambda seed: (cfg, requests)):
+            self.assertEqual(scheduler.compare(None, "static", 552), "rejected_capacity")
+            with patch.object(scheduler.Scheduler, "add", side_effect=ValueError("KV cache")):
+                with self.assertRaisesRegex(ValueError, "KV cache"):
+                    scheduler.compare(None, "static", 552)
+
+    def test_budget_rejection_must_match_the_offending_request(self):
+        def reject(seq):
+            raise scheduler.PromptBudgetError(seq)
+
+        cfg, requests = scheduler.static(552)
+        cfg.max_num_batched_tokens = 255
+        requests.insert(0, scheduler.Request(0, 1, 1, 1))
+        with patch.object(scheduler, "_reference_trace", return_value=None), \
+                patch.dict(scheduler.CASES, static=lambda seed: (cfg, requests)):
+            self.assertEqual(scheduler.compare(None, "static", 552), "rejected_budget")
+            with patch.object(scheduler.Scheduler, "add", side_effect=reject):
+                with self.assertRaises(scheduler.PromptBudgetError):
+                    scheduler.compare(None, "static", 552)
+
     def test_boundary_fix_only_changes_one_row(self):
         def original():
             return [scheduler.Step(i, [(1, 512, 258, (0, 2, 3, 4))], [0], []) for i in range(4)]
@@ -48,6 +92,11 @@ class DifferentialTests(unittest.TestCase):
         self.assertGreater(first["preemptions"], 0)
         self.assertGreater(first["shared"], 0)
         self.assertEqual(first, run_state_checks(range(3, 4)))
+
+    def test_state_checks_exercise_both_output_limits(self):
+        stats = run_state_checks(range(2, 4))
+        self.assertGreater(stats["kv_capacity"], 0)
+        self.assertGreater(stats["max_model_len"], 0)
 
     def test_seed_outside_workload_is_not_a_silent_pass(self):
         with patch("sys.stderr"), self.assertRaises(SystemExit) as error:

@@ -97,8 +97,12 @@ changes. The runner checks every input and output length before reporting.
 - Benchmark trials start with an empty logical cache, so the CLI checks the
   longest possible cold prompt against `--max-num-batched-tokens`. Enable
   `--chunked-prefill` or `--dynamic-chunked-prefill` for longer prompts.
-- Simulation uses 4096 KV blocks by default. The largest request must satisfy
-  `input + output - 1 <= 256 * num_kvcache_blocks`. Use `--num-kvcache-blocks`
+- Benchmarks require the full target output. Before request warmup, the runner
+  checks each warmup and measured request against the engine's effective
+  context limit and [KV capacity](scheduler.md#kv-capacity-per-request) `C`.
+  A trial fails if `input + output - 1 > C`.
+- Simulation also checks the largest configured request against
+  `C = 256 * num_kvcache_blocks`. Use `--num-kvcache-blocks` (default 4096)
   to vary memory pressure in simulation.
 
 ## Replay the original benchmark inputs

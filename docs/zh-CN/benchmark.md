@@ -86,9 +86,11 @@ python serving_bench.py --simulate --num-requests 32 --warmup-requests 0 \
   加权模式逐对检查，独立均匀分布则检查两侧最大长度之和。
 - 每次压测都从空逻辑缓存开始，命令行按冷启动时可能出现的最长输入检查单步预算。
   超过 `--max-num-batched-tokens` 时，请启用 `--chunked-prefill` 或 `--dynamic-chunked-prefill`。
-- 模拟默认使用 4096 个 KV 块。最大请求要满足
-  `输入长度 + 输出长度 - 1 <= 256 * num_kvcache_blocks`。
-  可以用 `--num-kvcache-blocks` 调整模拟时的缓存压力。
+- 压测要求完整输出目标长度。请求预热前，程序会按引擎的有效上下文上限和
+  [KV 容量](scheduler.md#单条请求的-kv-容量) `C` 逐条检查预热与正式测量请求。
+  若 `输入长度 + 输出长度 - 1 > C`，本轮压测报错。
+- 模拟还会按 `C = 256 * num_kvcache_blocks` 检查配置允许的最大请求。
+  可以用 `--num-kvcache-blocks`（默认 4096）调整模拟时的缓存压力。
 
 ## 回放历史压测输入
 

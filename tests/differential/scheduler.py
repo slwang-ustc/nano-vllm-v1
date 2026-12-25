@@ -70,10 +70,26 @@ class Step(NamedTuple):
     preempted: list[int]
 
 
-def trace(classes, config, requests, *, echo):
+class _PromptTooLong(ValueError):
+    """The particular prompt rejected at admission exceeds the physical cache."""
+
+
+def expected_completion(prompt, outputs, model_len, capacity):
+    """Count samples with EOS disabled. The last sample needs no KV slot."""
+    count = min(outputs, model_len - prompt, capacity - prompt + 1)
+    if count == outputs:
+        return count, "max_tokens"
+    if count == model_len - prompt:
+        return count, "max_model_len"
+    return count, "kv_capacity"
+
+
+def trace(classes, config, requests, *, echo, observed=None):
     scheduler, sequence, sampling = classes
     engine = scheduler(config)
-    indices, victims, steps = {}, [], []
+    capacity = config.kvcache_block_size * config.num_kvcache_blocks
+    indices = {} if observed is None else observed
+    victims, steps = [], []
     preempt = engine.preempt
 
     def record_victim(seq):
@@ -85,14 +101,27 @@ def trace(classes, config, requests, *, echo):
         for index, req in enumerate(requests):
             if req.arrival == tick:
                 seq = sequence([req.token] * req.length, sampling(ignore_eos=True, max_tokens=req.outputs))
-                engine.add(seq)
                 indices[seq] = index
+                try:
+                    engine.add(seq)
+                except ValueError as exc:
+                    if req.length > capacity and "KV cache" in str(exc):
+                        raise _PromptTooLong(str(exc)) from exc
+                    raise
         if engine.is_finished():
             if len(indices) == len(requests):
                 assert not engine.block_manager.used_block_ids, "KV blocks remain in use"
                 for seq, i in indices.items():
-                    expected = requests[i].token if echo else 42
-                    assert seq.is_finished and seq.completion_token_ids == [expected] * requests[i].outputs
+                    req = requests[i]
+                    expected = req.token if echo else 42
+                    count = req.outputs
+                    # The pinned reference must still emit all originally requested tokens.
+                    if sequence is Sequence:
+                        count, reason = expected_completion(req.length, req.outputs, config.max_model_len, capacity)
+                        assert seq.finish_reason == reason, f"request {i}: expected {reason}, got {seq.finish_reason}"
+                    assert seq.is_finished and seq.completion_token_ids == [expected] * count, (
+                        f"request {i}: expected {count} copies of token {expected}, got {seq.completion_token_ids}"
+                    )
                 return steps
             continue
         batch = engine.schedule()
@@ -105,11 +134,9 @@ def trace(classes, config, requests, *, echo):
     raise RuntimeError("scheduler failed to finish in 200 steps")
 
 
-def compare(reference, suite, seed):
-    cfg, requests = CASES[suite](seed)
-    echo = suite != "static"
+def _reference_trace(reference, cfg, requests, echo):
     try:
-        expected = trace(reference, cfg, requests, echo=echo)
+        return trace(reference, cfg, requests, echo=echo)
     except AssertionError as exc:
         # Only the two known assertions in the pinned original are recoverable.
         tb = exc.__traceback__
@@ -118,23 +145,31 @@ def compare(reference, suite, seed):
         location = (tb.tb_frame.f_globals["__name__"], tb.tb_lineno)
         if location not in {("nanovllm.engine.block_manager", 178), ("nanovllm.engine.scheduler", 85)}:
             raise
-        expected = None
+        return None
 
+
+def compare(reference, suite, seed):
+    cfg, requests = CASES[suite](seed)
+    echo = suite != "static"
+    expected = _reference_trace(reference, cfg, requests, echo)
+    observed = {}
     try:
-        actual = trace((Scheduler, Sequence, SamplingParams), cfg, requests, echo=echo)
-    except PromptBudgetError:
+        actual = trace((Scheduler, Sequence, SamplingParams), cfg, requests, echo=echo, observed=observed)
+    except PromptBudgetError as exc:
         if (expected is None and not cfg.chunked_prefill
-                and any(r.length > cfg.max_num_batched_tokens for r in requests)):
+                and any(seq.seq_id == exc.request_id and requests[i].length > cfg.max_num_batched_tokens
+                        for seq, i in observed.items())):
             return "rejected_budget"
         raise
-    except ValueError as exc:
-        capacity = cfg.kvcache_block_size * cfg.num_kvcache_blocks
-        if expected is None and "KV cache" in str(exc) and any(r.length + r.outputs - 1 > capacity for r in requests):
+    except _PromptTooLong:
+        if expected is None:
             return "rejected_capacity"
         raise
 
+    truncated = [i for seq, i in observed.items() if seq.finish_reason == "kv_capacity"]
     if expected is None:
-        return "recovered"
+        return "truncated_capacity" if truncated else "recovered"
+    assert not truncated, f"previously completed requests truncated: {truncated}"
     result = "exact" if all(s.sample_indices for s in expected) else "exact_with_unsampled_steps"
     if suite == "static" and seed == 7944:
         # An unfinished duplicate in the old scheduler hid a complete KV block.

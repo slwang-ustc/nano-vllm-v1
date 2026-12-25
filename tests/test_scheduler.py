@@ -39,7 +39,7 @@ class SchedulerTests(unittest.TestCase):
         for h, block_id in bm.hash_to_block_id.items():
             self.assertEqual(bm.blocks[block_id].hash, h)
 
-    def step(self, s):
+    def step(self, s, token=1):
         batch = s.schedule()
         self.assertTrue(batch)
         self.assertEqual(len(batch), len(set(batch)))
@@ -52,7 +52,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertLessEqual(s.last_prefill_tokens, s.prefill_budget)
         self.check_blocks(s)
         indices = [i for i, seq in enumerate(batch) if seq.num_context_tokens == len(seq)]
-        s.postprocess(batch, [1] * len(indices), indices)
+        s.postprocess(batch, [token] * len(indices), indices)
         self.check_blocks(s)
         return work, indices
 
@@ -108,8 +108,81 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(s.is_finished())
         s = scheduler(blocks=1)
         with self.assertRaisesRegex(ValueError, "KV cache"):
-            submit(s, 256, outputs=2)
+            submit(s, 257)
         self.drain(s, [submit(s, 256)])
+
+    def test_kv_capacity_and_finish_priority(self):
+        # prompt, requested output, model limit, EOS step, ignore EOS, actual output, reason
+        cases = [
+            (256, 1, 4096, None, False, 1, "max_tokens"),
+            (256, 2, 4096, None, False, 1, "kv_capacity"),
+            (255, 2, 4096, None, False, 2, "max_tokens"),
+            (255, 3, 4096, None, False, 2, "kv_capacity"),
+            (128, 1024, 4096, 10, False, 10, "eos"),
+            (128, 1024, 4096, None, False, 129, "kv_capacity"),
+            (1, 4096, 4096, None, False, 256, "kv_capacity"),
+            (256, 1024, 4096, 1, False, 1, "eos"),
+            (256, 1024, 4096, 1, True, 1, "kv_capacity"),
+            (128, 1024, 256, None, False, 128, "max_model_len"),
+            (128, 128, 256, None, False, 128, "max_tokens"),
+            (128, 1024, 257, None, False, 129, "max_model_len"),
+            (128, 129, 257, None, False, 129, "max_tokens"),
+            (256, 1, 257, 1, False, 1, "eos"),
+        ]
+        for p, requested, limit, eos_at, ignore, count, reason in cases:
+            with self.subTest(p=p, requested=requested, limit=limit, eos_at=eos_at, ignore=ignore):
+                s = scheduler(blocks=1)
+                s.max_model_len = limit
+                seq = Sequence([7] * p, SamplingParams(max_tokens=requested, ignore_eos=ignore))
+                s.add(seq)
+                self.assertFalse(seq.block_table)
+                for i in range(1, count + 1):
+                    self.assertIsNone(seq.finish_reason)
+                    self.step(s, s.eos if i == eos_at else 1)
+                self.assertEqual(seq.finish_reason, reason)
+                self.assertEqual(seq.num_completion_tokens, count)
+                self.assertEqual(seq.last_token, s.eos if eos_at else 1)
+                self.assertEqual(seq.max_tokens, requested)
+                self.assertTrue(s.is_finished())
+                self.assertFalse(s.block_manager.used_block_ids)
+
+    def test_full_chunked_prompt_samples_once_and_retains_prefix(self):
+        s = scheduler(blocks=2, size=512, budget=256, chunked_prefill=True)
+        seq = submit(s, 1024, outputs=8)
+        for _ in range(3):
+            self.assertEqual(self.step(s), ([256], []))
+            self.assertIsNone(seq.finish_reason)
+        self.assertEqual(self.step(s), ([256], [0]))
+        self.assertEqual((seq.finish_reason, seq.completion_token_ids), ("kv_capacity", [1]))
+        self.assertFalse(s.block_manager.used_block_ids)
+        followup = submit(s, 513, outputs=2)
+        self.assertEqual(self.step(s), ([1], [0]))
+        self.assertEqual(followup.cached_prompt_tokens, 512)
+        self.assertEqual(self.step(s), ([1], [0]))
+        self.assertEqual(followup.finish_reason, "max_tokens")
+        self.assertTrue(s.is_finished())
+
+    def test_shared_prefix_under_pressure_can_replay_until_capacity(self):
+        for adaptive, dynamic in product([False, True], repeat=2):
+            with self.subTest(adaptive=adaptive, dynamic=dynamic):
+                s = scheduler(size=4, blocks=3, chunked_prefill=True,
+                              adaptive_batching=adaptive, dynamic_chunked_prefill=dynamic)
+                pair = [submit(s, 5, outputs=20) for _ in range(2)]
+                self.assertEqual(self.step(s), ([5, 1], [0, 1]))
+                self.assertFalse(s.block_manager.free_block_ids)
+                for _ in range(20):
+                    if s.is_finished():
+                        break
+                    self.step(s)
+                self.assertTrue(s.is_finished())
+                self.assertGreater(s.preemptions, 0)
+                self.assertEqual(s.cache_stats["requests"], 2)
+                self.assertEqual(s.cache_stats["intra_batch_tokens"], 4)
+                self.assertEqual(s.cache_stats["cached_tokens"], 4)
+                for seq in pair:
+                    self.assertEqual(seq.completion_token_ids, [1] * 8)
+                    self.assertEqual(seq.finish_reason, "kv_capacity")
+                self.assertFalse(s.block_manager.used_block_ids)
 
     def test_cached_prefix_boundaries_and_reset(self):
         for size in (256, 512):

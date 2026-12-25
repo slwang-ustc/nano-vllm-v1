@@ -61,7 +61,7 @@ def main():
         prompts = ["Explain prefix caching.", "What is a decode step?"]
         params = [SamplingParams(temperature=0.6, max_tokens=n) for n in (128, 64)]
         for result in llm.generate(prompts, params):
-            print(result["text"], len(result["token_ids"]))
+            print(result["text"], len(result["token_ids"]), result["finish_reason"])
         print(llm.get_metrics()["cache"])
         print(llm.drain_request_metrics())
     finally:
@@ -74,15 +74,19 @@ if __name__ == "__main__":
 
 `generate()` accepts a list of strings or a list of token ID lists. Pass one
 [SamplingParams](../../nanovllm/sampling_params.py) for the whole batch or one
-per prompt. The sampler requires `temperature > 1e-10`. Generation stops at
-EOS unless `ignore_eos=True`, or at the output or context limit. Results are
-dictionaries in input order. For chat messages, apply the tokenizer's chat
-template first, as shown in [example.py](../../example.py).
+per prompt. The sampler requires `temperature > 1e-10`. Each result is a
+dictionary with `text`, `token_ids` and `finish_reason`, returned in input order.
+The [scheduler](scheduler.md#kv-capacity-per-request) reports `eos` (unless
+`ignore_eos=True`), `max_tokens`, `max_model_len` or `kv_capacity` in that
+priority order. For chat messages, apply the tokenizer's chat template first,
+as shown in [example.py](../../example.py).
 
-For manual scheduling, `add_request()` returns the request ID. Each `step()`
-returns completed `(request_id, output_token_ids)` pairs and the sum of input
-and output lengths for those completed requests. Use the [metrics API](metrics.md)
-for actual per-step work and first-token timing.
+For manual scheduling, `add_request()` returns the request ID. By default,
+`step()` returns a list of completed `(request_id, output_token_ids)` pairs and
+the sum of input and output lengths for those requests.
+`step(return_finish_reason=True)` returns
+`(request_id, output_token_ids, finish_reason)` triples with the same token total.
+Use the [metrics API](metrics.md) for actual per-step work and first-token timing.
 
 ## Execution and tensor parallelism
 

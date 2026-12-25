@@ -101,11 +101,9 @@ class Scheduler:
         if len(seq) >= self.max_model_len:
             raise ValueError("Prompt must leave room for an output token within max_model_len")
         bm = self.block_manager
+        if len(seq) > bm.capacity:
+            raise ValueError(f"Prompt length {len(seq)} exceeds KV cache capacity of {bm.capacity} tokens")
         seq.block_size = bm.block_size
-        # The final sampled token is returned without ever needing its own KV slot.
-        need = min(len(seq) + seq.max_tokens, self.max_model_len) - 1
-        if need > len(bm.blocks) * bm.block_size:
-            raise ValueError("The request cannot fit in the KV cache even when running alone")
 
     def _update_batch_limit(self):
         if not self.adaptive_batching:
@@ -228,6 +226,18 @@ class Scheduler:
         self._inflight = ()
         self.block_manager.hash_to_block_id.clear()
 
+    def _get_finish_reason(self, seq: Sequence) -> str | None:
+        if not seq.ignore_eos and seq.last_token == self.eos:
+            return "eos"
+        if seq.num_completion_tokens >= seq.max_tokens:
+            return "max_tokens"
+        if len(seq) >= self.max_model_len:
+            return "max_model_len"
+        # The token just sampled needs a KV slot only if we run another forward pass.
+        if seq.num_cached_tokens >= self.block_manager.capacity:
+            return "kv_capacity"
+        return None
+
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], seq_need_compute_logits: list[int]):
         # A consumer cannot finish without the writer of its same-step prefix.
         if tuple(seqs) != self._inflight:
@@ -244,9 +254,8 @@ class Scheduler:
         for i, token_id in zip(expected, token_ids):
             seq = seqs[i]
             seq.append_token(token_id)
-            if ((not seq.ignore_eos and token_id == self.eos)
-                    or seq.num_completion_tokens == seq.max_tokens
-                    or len(seq) >= self.max_model_len):
+            seq.finish_reason = self._get_finish_reason(seq)
+            if seq.finish_reason is not None:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
                 self.running.remove(seq)

@@ -155,7 +155,9 @@ if __name__ == "__main__":
         llm.exit()
 ```
 
-聊天模板用法见 [example.py](example.py)。
+每条结果包含 `text`、`token_ids` 和 `finish_reason`。引擎在入队前检查 KV 缓存能否容纳提示词，
+生成时按需分配空间。若请求因达到 [KV 容量上限](docs/zh-CN/scheduler.md#单条请求的-kv-容量)而截断，
+`finish_reason` 为 `kv_capacity`，结果保留最后采样的 token。聊天模板用法见 [example.py](example.py)。
 
 ## 基准测试
 

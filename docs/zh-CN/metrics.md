@@ -26,6 +26,7 @@ try:
         llm.step()
     row, = llm.drain_request_metrics()
     assert row["request_id"] == request_id
+    assert row["finish_reason"] == "max_tokens"
     print(round(row["ttft_ms"], 2), round(row["tpot_ms"], 2))
     print(llm.get_metrics()["completed_requests"])
 finally:
@@ -73,6 +74,7 @@ finally:
 | 字段 | 解读方法 |
 |---|---|
 | `accepted_requests`、`completed_requests`、`cancelled_requests` | 已入队、已完成、入队后被取消的请求数。入队前拒绝的请求不计入。 |
+| `kv_capacity_requests`、`kv_capacity_rate` | 以 `finish_reason="kv_capacity"` 结束的请求数及其占 `completed_requests` 的比例。尚无请求完成时比例为零。 |
 | `requests_per_s`、`output_tokens_per_s`、`total_tokens_per_s` | 分别用完成请求数、生成 token 数、原始输入与生成 token 总数除以经过的秒数。请求完成时累计输入，每生成一个 token 就累计一次输出。 |
 | `scheduled_prefill_tokens`、`scheduled_decode_tokens` | 实际参与调度的 token 数。缓存复用会减少计算量，重算会增加计算量。 |
 | `waiting`、`running`、`peak_waiting`、`peak_running` | 等待队列和运行队列的当前长度及峰值。`preemptions` 统计抢占次数，同一请求可累计多次。 |
@@ -88,7 +90,7 @@ finally:
 可通过[三请求实验](kv-cache.md)区分本步共享与复用先前计算的 KV。
 两项计数均不含输出 token。
 
-实际推理时，设置 `enable_metrics=True` 可保留每个请求的明细。
+设置 `enable_metrics=True` 可保留每个请求的明细，其中 `finish_reason` 记录[结束原因](scheduler.md#单条请求的-kv-容量)。
 定期调用 `drain_request_metrics()` 取走已完成请求的记录及其 token 间隔，避免明细持续占用内存。
 系统计数始终可读。引擎空闲时，`reset_metrics()` 重置统计和调度策略状态，保留已有前缀。
 `reset_scheduler()` 还会清空逻辑 [KV 缓存](kv-cache.md)映射。

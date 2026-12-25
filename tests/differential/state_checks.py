@@ -7,8 +7,10 @@ from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.sampling_params import SamplingParams
 
+from .scheduler import expected_completion
 
-def _workload(rng: Random):
+
+def _workload(rng: Random, *, unbounded: bool):
     # Keep the draw order stable for replay. Tiny blocks stress boundaries in
     # the scheduler without imposing the GPU kernels' block-size constraints.
     size = rng.choice((1, 2, 3, 5, 7, 16, 256, 512))
@@ -30,7 +32,8 @@ def _workload(rng: Random):
     arrivals = defaultdict(list)
     for _ in range(rng.randint(1, 16)):
         length = rng.randint(1, max_prompt)
-        outputs = rng.randint(1, min(10, capacity - length + 1, config.max_model_len - length))
+        limit = 10 if unbounded else min(10, capacity - length + 1, config.max_model_len - length)
+        outputs = rng.randint(1, limit)
         shared = rng.randint(0, length // size) * size if rng.getrandbits(1) else length
         prompt = prefix[:shared] + [rng.randint(1, 4) for _ in range(length - shared)]
         arrivals[rng.randint(0, 5)].append((prompt, outputs))
@@ -67,6 +70,8 @@ def _check_batch(scheduler: Scheduler, batch: list[Sequence], memory: dict[int, 
     for seq in batch:
         cached, end = seq.num_cached_tokens, seq.num_context_tokens
         assert 0 <= cached < end <= len(seq), "invalid token range"
+        assert end <= len(bm.blocks) * size, "forward exceeds KV capacity"
+        assert seq.finish_reason is None, "scheduled a finished request"
         assert len(seq.block_table) == (end + size - 1) // size, "incorrect block table length"
         for logical, physical in enumerate(seq.block_table):
             start = logical * size
@@ -90,19 +95,20 @@ def _check_batch(scheduler: Scheduler, batch: list[Sequence], memory: dict[int, 
     return checks, work
 
 
-def _exercise(seed: int) -> dict[str, int]:
+def _exercise(seed: int, *, unbounded: bool) -> dict[str, int]:
     rng = Random(seed)
-    scheduler, arrivals = _workload(rng)
+    scheduler, arrivals = _workload(rng, unbounded=unbounded)
     bm = scheduler.block_manager
-    expected_outputs = sum(count for group in arrivals.values() for _, count in group)
-    requests = []
+    capacity = len(bm.blocks) * bm.block_size
+    requests = {}
     memory = {}
     steps = checks = work = sampled = 0
     for turn in range(20_000):
         for prompt, outputs in arrivals.pop(turn, []):
             seq = Sequence(prompt, SamplingParams(max_tokens=outputs, ignore_eos=True))
             scheduler.add(seq)
-            requests.append(seq)
+            requests[seq] = expected_completion(len(prompt), outputs, scheduler.max_model_len, capacity)
+            assert seq.max_tokens == outputs, "admission changed the requested output limit"
         if scheduler.is_finished():
             if not arrivals:
                 break
@@ -118,20 +124,31 @@ def _exercise(seed: int) -> dict[str, int]:
         scheduler.postprocess(batch, [rng.randint(1, 4) for _ in indices], indices)
         _check_ownership(scheduler)
         assert all(b.pending_hash == -1 for b in bm.blocks), "pending write after postprocess"
+        for seq in batch:
+            count, reason = requests[seq]
+            done = seq.num_completion_tokens == count
+            assert seq.is_finished == done, f"incorrect finish time for {reason}"
+            assert seq.finish_reason == (reason if done else None), f"incorrect finish reason for {reason}"
+            if done:
+                assert not seq.block_table, "finished sequence retained blocks"
         steps += 1
     else:
         raise AssertionError("scheduler did not finish in 20,000 turns")
 
     assert not bm.used_block_ids, "blocks still in use after completion"
-    assert sampled == expected_outputs, "sample count differs from requested output lengths"
-    assert all(q.is_finished and q.num_completion_tokens == q.max_tokens for q in requests), "lost output"
+    assert sampled == sum(count for count, _ in requests.values()), "incorrect sample count"
+    for seq, (count, reason) in requests.items():
+        assert seq.is_finished and seq.num_completion_tokens == count, "lost output"
+        assert seq.finish_reason == reason, "incorrect final reason"
     stats = scheduler.cache_stats
     assert stats["requests"] == len(requests), "incorrect request count"
     assert scheduler.preemptions == sum(q.preemptions for q in requests), "incorrect preemption count"
     assert stats["cached_tokens"] == sum(q.cached_prompt_tokens for q in requests), "incorrect reuse count"
     assert stats["intra_batch_tokens"] == sum(q.intra_batch_tokens for q in requests), "incorrect sharing count"
     return dict(requests=len(requests), steps=steps, checks=checks, preemptions=scheduler.preemptions,
-                shared=stats["intra_batch_tokens"], work=work)
+                shared=stats["intra_batch_tokens"], work=work,
+                kv_capacity=sum(q.finish_reason == "kv_capacity" for q in requests),
+                max_model_len=sum(q.finish_reason == "max_model_len" for q in requests))
 
 
 def run_state_checks(seeds: range) -> dict[str, int]:
@@ -140,8 +157,10 @@ def run_state_checks(seeds: range) -> dict[str, int]:
         raise RuntimeError("State checks require Python assertions. Disable -O and PYTHONOPTIMIZE.")
     totals = Counter()
     for seed in seeds:
-        try:
-            totals.update(_exercise(seed))
-        except Exception as error:
-            raise AssertionError(f"State check failed for seed={seed}: {error}") from error
+        # Keep the original workloads intact, then allow max_tokens to exceed either limit.
+        for unbounded in (False, True):
+            try:
+                totals.update(_exercise(seed, unbounded=unbounded))
+            except Exception as error:
+                raise AssertionError(f"State check failed for seed={seed}, unbounded={unbounded}: {error}") from error
     return dict(totals)

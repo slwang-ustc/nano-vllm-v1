@@ -109,5 +109,9 @@ costs **5 MiB per GPU**. This estimate covers the KV tensors alone. All ranks
 use the smallest available block count across ranks. CPU simulation instead
 uses `--num-kvcache-blocks` (default 4096) to model capacity.
 
+Multiply the block count by the block size to find the
+[KV capacity per request](scheduler.md#kv-capacity-per-request). A prompt
+that fills the pool can still yield one token if the context limit allows it.
+
 See [metrics](metrics.md), [benchmark options](benchmark.md) and
 [cache regression tests](../../tests/test_scheduler.py).

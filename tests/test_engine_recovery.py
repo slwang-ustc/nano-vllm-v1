@@ -34,6 +34,22 @@ class EngineRecoveryTests(unittest.TestCase):
         self.assertEqual(len(engine.drain_request_metrics()), 2)
         engine.reset_scheduler()
 
+    def test_retry_finishes_at_capacity_once_and_unblocks_waiter(self):
+        engine = self.engine(num_kvcache_blocks=1)
+        first = engine.add_request([2] * 256, SamplingParams(max_tokens=8))
+        second = engine.add_request([3], SamplingParams(max_tokens=1))
+        engine.model_runner.advance = Mock(side_effect=[RuntimeError("temporary"), None, None])
+        with self.assertRaisesRegex(RuntimeError, "temporary"):
+            engine.step()
+        self.assertEqual(engine.get_metrics()["kv_capacity_requests"], 0)
+        self.assertEqual(engine.step(return_finish_reason=True), ([(first, [1], "kv_capacity")], 257))
+        self.assertEqual(engine.step(), ([(second, [1])], 2))
+        self.assertTrue(engine.is_finished())
+        stats = engine.get_metrics()
+        self.assertEqual(stats["kv_capacity_requests"], 1)
+        self.assertEqual(stats["kv_capacity_rate"], 0.5)
+        self.assertEqual(stats["kv_blocks_used"], 0)
+
     def test_retry_pure_chunk_after_an_earlier_chunk(self):
         engine = self.engine(chunked_prefill=True, max_num_batched_tokens=128)
         engine.add_request([2] * 300, SamplingParams(max_tokens=1))

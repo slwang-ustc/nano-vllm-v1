@@ -62,8 +62,11 @@ branch under **Actions → CPU tests → Run workflow** on GitHub.
 
 The first three suites compare request order, cached lengths, new token counts, physical
 block tables, sample indices and preemption victims at each step. The `state` suite checks
-the current implementation independently. The `runner` suite uses CPU tensors and one
-continuous random stream, replayed from the start. The [two-layer Qwen3 test](../../tests/test_qwen3_cpu.py)
+the current implementation independently. It runs each seed twice, first with the
+original output limits and then with `max_tokens` allowed to exceed the KV or
+context limit. It checks finish reasons, token counts and block release.
+The `runner` suite uses CPU tensors and one continuous random stream, replayed
+from the start. The [two-layer Qwen3 test](../../tests/test_qwen3_cpu.py)
 uses synthetic weights and CPU attention to compare paged logits with independent dense
 recomputation. See the [hardware validation checklist](architecture.md) for real kernels and performance.
 
@@ -71,6 +74,7 @@ recomputation. See the [hardware validation checklist](architecture.md) for real
 
 ```bash
 python -m tests.differential --full
+python -m tests.differential --suite static --seed 552
 python -m tests.differential --suite static --seed 7944
 python -m tests.differential --suite state --seed 3
 python -m tests.differential --suite runner --full
@@ -79,9 +83,16 @@ python -m tests.differential --suite runner --full
 Unexpected differences exit with a nonzero status. Use the suite and seed from the
 failure message to replay the case. In scheduling comparisons, `exact` means the
 traces match. `exact_with_unsampled_steps` includes chunks with no sampling.
-For known assertions in the original code, the report separates recovered cases
-from explicit budget and capacity rejections. A new assertion or failure to finish
-a previously valid workload fails the check.
+For known assertions in `357860a`, the report distinguishes full recovery
+(`recovered`), budget rejection (`rejected_budget`), prompts larger than the KV
+pool (`rejected_capacity`) and completed workloads with at least one
+[capacity truncation](scheduler.md#kv-capacity-per-request) (`truncated_capacity`).
+A new assertion, truncation or failure to finish a previously valid workload
+fails the check.
+
+Static seed 552 requests eight outputs after a 256-token prompt in a single
+256-token block. The engine returns one token with `finish_reason="kv_capacity"`.
+The comparison reports `truncated_capacity`.
 
 The quick run includes seed 7944. The original scheduler replaced a complete prefix
 index with a block containing just one token. With the fix, the first row in step 4

@@ -167,6 +167,10 @@ if __name__ == "__main__":
         llm.exit()
 ```
 
+Each result includes `text`, `token_ids` and `finish_reason`. The engine checks
+that the prompt fits in the KV cache and allocates space for output as needed.
+If [KV capacity](docs/en/scheduler.md#kv-capacity-per-request) cuts generation
+short, `finish_reason` is `kv_capacity` and the result keeps the last sampled token.
 See [example.py](example.py) for chat templates.
 
 ## Benchmarks

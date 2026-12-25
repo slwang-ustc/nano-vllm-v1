@@ -64,7 +64,8 @@ class EngineMetricsTests(unittest.TestCase):
         engine = self.engine(dynamic_chunked_prefill=True, max_num_batched_tokens=128)
         tokens = list(range(513))
         sp = SamplingParams(max_tokens=1)
-        self.assertEqual(engine.generate([tokens], sp, False), [{"text": "", "token_ids": [1]}])
+        self.assertEqual(engine.generate([tokens], sp, False),
+                         [{"text": "", "token_ids": [1], "finish_reason": "max_tokens"}])
         self.assertEqual(engine.get_metrics()["cache"]["cached_tokens"], 0)
         engine.reset_metrics()
         self.assertEqual(engine.drain_request_metrics(), [])
@@ -79,6 +80,37 @@ class EngineMetricsTests(unittest.TestCase):
         self.assertEqual(stats["cache"]["request_hit_rate"], 1)
         self.assertEqual(stats["prompt_tokens"], 513)
         self.assertEqual(stats["completed_requests"], 1)
+
+    def test_generate_reports_capacity_with_and_without_detail(self):
+        for detailed in (True, False):
+            with self.subTest(detailed=detailed):
+                engine = self.engine(num_kvcache_blocks=1, enable_metrics=detailed, eos=1)
+                self.assertEqual(engine.get_metrics()["kv_capacity_rate"], 0.0)
+                results = engine.generate(
+                    [[2] * 256, [3] * 255, [4] * 256],
+                    [SamplingParams(max_tokens=8, ignore_eos=True),
+                     SamplingParams(max_tokens=2, ignore_eos=True),
+                     SamplingParams(max_tokens=8)], False,
+                )
+                reasons = ["kv_capacity", "max_tokens", "eos"]
+                self.assertEqual([r["finish_reason"] for r in results], reasons)
+                self.assertEqual([r["token_ids"] for r in results], [[1], [1, 1], [1]])
+                rows = engine.drain_request_metrics()
+                if detailed:
+                    self.assertEqual([r["finish_reason"] for r in rows], reasons)
+                    self.assertIsNone(rows[0]["tpot_ms"])
+                    self.assertEqual(rows[0]["itl_ms"], [])
+                else:
+                    self.assertEqual(rows, [])
+                stats = engine.get_metrics()
+                self.assertEqual(stats["completed_requests"], 3)
+                self.assertEqual(stats["cancelled_requests"], 0)
+                self.assertEqual(stats["output_tokens"], 4)
+                self.assertEqual(stats["kv_capacity_requests"], 1)
+                self.assertAlmostEqual(stats["kv_capacity_rate"], 1 / 3)
+                engine.reset_metrics()
+                self.assertEqual(engine.get_metrics()["kv_capacity_requests"], 0)
+                self.assertEqual(engine.get_metrics()["kv_capacity_rate"], 0.0)
 
     def test_disabled_detail_still_counts_outputs(self):
         engine = self.engine(enable_metrics=False, max_model_len=5)
@@ -102,6 +134,16 @@ class EngineMetricsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 engine.add_request([1], SamplingParams(), arrival_time=invalid)
         self.assertEqual(engine.get_metrics()["accepted_requests"], 0)
+        self.assertTrue(engine.is_finished())
+
+    def test_oversized_prompt_rejects_batch_without_disturbing_waiters(self):
+        engine = self.engine(num_kvcache_blocks=1, chunked_prefill=True)
+        sp = SamplingParams(max_tokens=1)
+        first = engine.add_request([3], sp)
+        with self.assertRaisesRegex(ValueError, "KV cache"):
+            engine.generate([[2] * 256, [1] * 257], sp, False)
+        self.assertEqual(engine.get_metrics()["accepted_requests"], 1)
+        self.assertEqual(engine.step(), ([(first, [1])], 2))
         self.assertTrue(engine.is_finished())
 
     def test_tp_preflight_and_cleanup_with_fake_devices(self):

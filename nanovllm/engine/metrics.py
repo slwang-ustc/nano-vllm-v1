@@ -24,6 +24,7 @@ class _Request:
         decode_ms = (self.last - self.first) * 1000
         return {
             "request_id": seq.seq_id,
+            "finish_reason": seq.finish_reason,
             "prompt_tokens": seq.num_prompt_tokens,
             "output_tokens": seq.num_completion_tokens,
             "cached_tokens": seq.cached_prompt_tokens,
@@ -52,6 +53,7 @@ class EngineMetrics:
         self.pending: dict[int, _Request] = {}
         self.completed: list[dict] = []
         self.accepted = self.finished = self.cancelled = self.inputs = self.outputs = 0
+        self.kv_capacity_requests = 0
         self.prefill = self.decode = self.steps = self.batch_sum = 0
         self.peak_waiting = self.peak_running = self.peak_batch = self.peak_blocks = 0
         self.last_step = {}
@@ -102,6 +104,8 @@ class EngineMetrics:
                 self.pending[seq.seq_id].token(now)
             if seq.is_finished:
                 self.finished += 1
+                if seq.finish_reason == "kv_capacity":
+                    self.kv_capacity_requests += 1
                 self.inputs += seq.num_prompt_tokens
                 if self.detailed:
                     self.completed.append(self.pending.pop(seq.seq_id).finish(seq))
@@ -116,6 +120,8 @@ class EngineMetrics:
             "accepted_requests": self.accepted,
             "cancelled_requests": self.cancelled,
             "completed_requests": self.finished,
+            "kv_capacity_requests": self.kv_capacity_requests,
+            "kv_capacity_rate": self.kv_capacity_requests / self.finished if self.finished else 0.0,
             "prompt_tokens": self.inputs,
             "output_tokens": self.outputs,
             "requests_per_s": self.finished / elapsed if elapsed else 0.0,

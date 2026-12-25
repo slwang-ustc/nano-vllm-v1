@@ -21,6 +21,7 @@ class Sequence:
             raise ValueError("max_tokens must be positive")
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
+        self.finish_reason: str | None = None
         self.block_size = block_size
         self.token_ids = copy(token_ids)
         self.last_token = token_ids[-1]

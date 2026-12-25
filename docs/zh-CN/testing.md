@@ -55,7 +55,9 @@ python -B -m unittest tests.test_engine_compare tests.test_compare_worker tests.
 | `runner` | 12 | 800 | 相同调度结果经序列化往返后，输入、位置、槽位、块表与采样行是否一致 |
 
 前三组还逐步比较请求顺序、命中长度、计算量、物理块表、采样行和抢占对象。
-`state` 独立核对当前实现的状态。`runner` 使用固定随机流和 CPU 张量，复现时从头回放。
+`state` 独立核对当前实现的状态。每个种子运行两次，先沿用原有输出上限，
+再允许 `max_tokens` 超过 KV 容量或上下文限制，核对结束原因、token 数和块释放情况。
+`runner` 使用固定随机流和 CPU 张量，复现时从头回放。
 [两层 Qwen3 测试](../../tests/test_qwen3_cpu.py)另用合成权重和 CPU 注意力实现，
 将分页执行的 logits 与逐条完整重算进行对照。真实内核和硬件性能仍需按[硬件验证清单](architecture.md)检查。
 
@@ -63,6 +65,7 @@ python -B -m unittest tests.test_engine_compare tests.test_compare_worker tests.
 
 ```bash
 python -m tests.differential --full
+python -m tests.differential --suite static --seed 552
 python -m tests.differential --suite static --seed 7944
 python -m tests.differential --suite state --seed 3
 python -m tests.differential --suite runner --full
@@ -70,8 +73,13 @@ python -m tests.differential --suite runner --full
 
 遇到非预期差异时，工具以非零状态退出。可按错误信息中的测试组和种子复现。
 前三组中，`exact` 表示轨迹完全相同，`exact_with_unsampled_steps` 表示其中含有不采样的分块步骤。
-原版触发已知断言时，分别统计修复后完成的请求组和明确拒绝的超预算、超容量请求组。
-当前版本触发断言或无法完成原本有效的请求会导致失败。
+若 `357860a` 触发已知断言，新版完整生成时记为 `recovered`，完成时至少有一条请求因
+[KV 容量而截断](scheduler.md#单条请求的-kv-容量)则记为 `truncated_capacity`。
+超预算拒绝记为 `rejected_budget`，提示词本身超过 KV 总容量而被拒绝记为 `rejected_capacity`。
+若新版触发断言，或原本能完整生成的请求被截断或无法完成，测试失败。
+
+`static` 种子 552 只有一个 256 token 的块，提示词长度为 256，要求输出 8 个 token。
+引擎返回 1 个 token，`finish_reason` 为 `kv_capacity`，差分结果为 `truncated_capacity`。
 
 快速测试固定包含种子 7944。原版用一个只写入 1 个 token 的块覆盖了完整前缀的索引。
 修复后，第 4 步第一条请求可复用 768 个 token，只需计算 2 个。工具只修正原版轨迹中的

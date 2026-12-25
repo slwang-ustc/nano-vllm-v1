@@ -57,6 +57,37 @@ class BenchmarkRunnerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             engine.reset_scheduler()
 
+    def test_trial_checks_actual_limits_for_both_workloads_before_warmup(self):
+        # One request selects only 511:2. Two requests also select 512:2.
+        for offline in (False, True):
+            args = parse_args(["--simulate", "--length-mix", "511:2:1", "512:2:1"], offline=offline)
+            for blocks, limit, reason in ((1, 514, "KV cache"), (2, 513, "max_model_len")):
+                clock = runner.SimulationClock()
+                # The simulated runner always samples 1. Benchmarks must ignore EOS.
+                engine = LLM.simulated(clock=clock, advance=clock.advance, max_model_len=limit, eos=1,
+                                       num_kvcache_blocks=blocks, kvcache_block_size=512)
+                self.addCleanup(engine.exit)
+                for count, warmup in ((2, 1), (1, 2), (2, 0)):
+                    args.num_requests, args.warmup_requests = count, warmup
+                    with self.subTest(offline=offline, limit=limit, count=count, warmup=warmup):
+                        with self.assertRaisesRegex(ValueError, reason):
+                            runner.run_workload(engine, args, clock, clock.advance)
+                        self.assertEqual(clock(), 0)
+                        self.assertEqual(engine.get_metrics()["accepted_requests"], 0)
+                args.num_requests = args.warmup_requests = 1
+                report = runner.run_workload(engine, args, clock, clock.advance)
+                self.assertEqual(report["summary"]["output_tokens"], 2)
+
+    def test_measure_preflights_late_arrivals_before_any_submission(self):
+        clock = runner.SimulationClock()
+        engine = LLM.simulated(clock=clock, advance=clock.advance, num_kvcache_blocks=1)
+        self.addCleanup(engine.exit)
+        with self.assertRaisesRegex(ValueError, "KV cache"):
+            runner.measure(engine, [[1], [2] * 256], SamplingParams(max_tokens=2, ignore_eos=True),
+                           [0, 1], clock, clock.advance)
+        self.assertEqual(clock(), 0)
+        self.assertEqual(engine.get_metrics()["accepted_requests"], 0)
+
     def test_cold_after_identical_warmup_and_on_reuse_without_warmup(self):
         args = parse_args(["--simulate", "--warmup-requests", "1", "--num-requests", "1",
                            "--chunked-prefill", "--max-num-batched-tokens", "128"])

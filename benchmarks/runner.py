@@ -9,7 +9,7 @@ import time
 
 from benchmarks.gpu_monitor import monitor_gpus
 from benchmarks.metrics import summarize, summarize_profiles
-from benchmarks.workload import build_workload, workload_fingerprint
+from benchmarks.workload import build_workload, validate_fixed_length, workload_fingerprint
 
 
 class SimulationClock:
@@ -61,15 +61,28 @@ def engine_session(args):
         engine.exit()
 
 
-def measure(engine, prompts, params, arrivals, clock, wait, *, trace=None, profiles=None):
-    """Replay scheduled arrivals. Match completions to input indices even when reordered."""
+def _validate_inputs(engine, prompts, params, arrivals, profiles):
     n = len(prompts)
-    if not isinstance(params, (list, tuple)):
-        params = [params] * n
     if len(params) != n or len(arrivals) != n or (profiles is not None and len(profiles) != n):
         raise ValueError("Expected matching prompt, sampling, arrival and profile counts")
     if any(not isfinite(t) or t < 0 or (i and t < arrivals[i - 1]) for i, t in enumerate(arrivals)):
         raise ValueError("Arrival offsets must be finite, nonnegative and nondecreasing")
+    scheduler = engine.scheduler
+    capacity = scheduler.block_manager.capacity
+    for prompt, sampling in zip(prompts, params):
+        validate_fixed_length(len(prompt), sampling.max_tokens, scheduler.max_model_len, capacity)
+
+
+def measure(engine, prompts, params, arrivals, clock, wait, *, trace=None, profiles=None):
+    """Replay scheduled arrivals. Match completions to input indices even when reordered."""
+    if not isinstance(params, (list, tuple)):
+        params = [params] * len(prompts)
+    _validate_inputs(engine, prompts, params, arrivals, profiles)
+    return _replay(engine, prompts, params, arrivals, clock, wait, trace=trace, profiles=profiles)
+
+
+def _replay(engine, prompts, params, arrivals, clock, wait, *, profiles, trace=None):
+    n = len(prompts)
     submitted = {}
     records = []
     i = 0
@@ -166,17 +179,19 @@ def _environment_id(args):
 
 def run_workload(engine, args, clock, wait):
     """Run one trial. Model initialization and request warmup are outside the timed window."""
-    warmup = _warmup(engine, args, clock, wait)
+    # Validate the measured requests before warmup submits any work.
     requests = build_workload(args)
-    fingerprint = workload_fingerprint(requests)
     inputs = _prepare(requests)
+    _validate_inputs(engine, **inputs)
+    warmup = _warmup(engine, args, clock, wait)
+    fingerprint = workload_fingerprint(requests)
     trace = [] if args.record_steps else None
     _reset_sampling(args, clock)
     with monitor_gpus(0 if args.simulate else args.gpu_monitor_interval) as samples:
         if args.offline:
             system, records = _generate(engine, inputs["prompts"], inputs["params"], inputs["profiles"])
         else:
-            system, records = measure(engine, clock=clock, wait=wait, trace=trace, **inputs)
+            system, records = _replay(engine, clock=clock, wait=wait, trace=trace, **inputs)
 
     system["effective_max_model_len"] = engine.scheduler.max_model_len
     system["environment_id"] = _environment_id(args)

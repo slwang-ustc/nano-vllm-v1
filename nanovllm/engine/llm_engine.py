@@ -131,7 +131,8 @@ class LLMEngine:
         self._metrics.add(seq, now if arrival_time is None else arrival_time, len(self.scheduler.waiting))
         return seq.seq_id
 
-    def step(self):
+    def step(self, *, return_finish_reason: bool = False):
+        """Return finished (request ID, token IDs) rows, optionally with a reason, and their total length."""
         self._check_open()
         if self._retry_batch is None:
             started = self._clock()
@@ -166,8 +167,14 @@ class LLMEngine:
         except BaseException as error:
             self._fail(error)
             raise
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        return outputs, sum(len(seq) for seq in seqs if seq.is_finished)
+        outputs = []
+        total = 0
+        for seq in seqs:
+            if seq.is_finished:
+                row = (seq.seq_id, seq.completion_token_ids)
+                outputs.append((*row, seq.finish_reason) if return_finish_reason else row)
+                total += len(seq)
+        return outputs, total
 
     def is_finished(self):
         return self.scheduler.is_finished()
@@ -231,13 +238,13 @@ class LLMEngine:
             num_total_tokens = 0
             t = perf_counter()
             while not self.is_finished():
-                output, num_step_tokens = self.step()
+                output, num_step_tokens = self.step(return_finish_reason=True)
                 num_total_tokens += num_step_tokens
                 if use_tqdm:
                     total_throughput = num_total_tokens / (perf_counter() - t)
                     pbar.set_postfix({"total_throughput": f"{int(total_throughput)}tok/s"})
-                for seq_id, token_ids in output:
-                    outputs[seq_id] = token_ids
+                for seq_id, token_ids, reason in output:
+                    outputs[seq_id] = token_ids, reason
                     if use_tqdm:
                         pbar.update(1)
         except PromptBudgetError:
@@ -253,8 +260,12 @@ class LLMEngine:
             if use_tqdm:
                 pbar.close()
         return [
-            {"text": self.tokenizer.decode(outputs[sid]) if self.tokenizer else "", "token_ids": outputs[sid]}
-            for sid in sorted(outputs)
+            {
+                "text": self.tokenizer.decode(token_ids) if self.tokenizer else "",
+                "token_ids": token_ids,
+                "finish_reason": reason,
+            }
+            for _, (token_ids, reason) in sorted(outputs.items())
         ]
 
 

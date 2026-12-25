@@ -78,6 +78,17 @@ def _bounds(args, side):
     return low, high
 
 
+def validate_fixed_length(input_len: int, output_len: int, max_model_len: int, kv_capacity: int | None):
+    """Benchmarks need the full output even when the engine allows early termination."""
+    total = input_len + output_len
+    if total > max_model_len:
+        raise ValueError(f"Input {input_len} plus output {output_len} exceeds max_model_len={max_model_len}.")
+    # The last sampled token never needs a KV slot.
+    if kv_capacity is not None and total - 1 > kv_capacity:
+        raise ValueError(f"Request {input_len}:{output_len} needs {total - 1} KV slots "
+                         f"but the KV cache holds {kv_capacity}.")
+
+
 def validate_lengths(args):
     """Validate one scalar experiment after sweep expansion. Normalize only length defaults."""
     inputs, outputs = _bounds(args, "input"), _bounds(args, "output")
@@ -96,13 +107,11 @@ def validate_lengths(args):
         pairs = [(inputs[1], outputs[1])]
     if not _is_integer(args.shared_prefix_len) or not 0 <= args.shared_prefix_len <= shortest:
         raise ValueError("--shared-prefix-len must be nonnegative and fit the shortest input.")
+    kv_capacity = args.num_kvcache_blocks * 256 if args.simulate else None
     for n, m in pairs:
-        if n + m > args.max_model_len:
-            raise ValueError(f"Input {n} plus output {m} exceeds --max-model-len.")
+        validate_fixed_length(n, m, args.max_model_len, kv_capacity)
         if n > args.max_num_batched_tokens and not args.chunked_prefill:
             raise ValueError("Input exceeds --max-num-batched-tokens. Enable chunked prefill or raise the budget.")
-        if args.simulate and n + m - 1 > args.num_kvcache_blocks * 256:
-            raise ValueError(f"Request {n}:{m} cannot fit in the simulated KV cache.")
 
 
 def _lengths(args, count, seed):

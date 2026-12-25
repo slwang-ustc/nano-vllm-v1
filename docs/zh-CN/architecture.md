@@ -57,7 +57,7 @@ def main():
         prompts = ["Explain prefix caching.", "What is a decode step?"]
         params = [SamplingParams(temperature=0.6, max_tokens=n) for n in (128, 64)]
         for result in llm.generate(prompts, params):
-            print(result["text"], len(result["token_ids"]))
+            print(result["text"], len(result["token_ids"]), result["finish_reason"])
         print(llm.get_metrics()["cache"])
         print(llm.drain_request_metrics())
     finally:
@@ -70,12 +70,15 @@ if __name__ == "__main__":
 
 `generate()` 接受字符串列表或由多条 token ID 序列组成的列表。可以整批共用一组
 [SamplingParams](../../nanovllm/sampling_params.py)，也可以每条输入单独设置。
-采样器要求 `temperature > 1e-10`。生成遇到 EOS 时结束，除非启用
-`ignore_eos=True`。达到输出长度上限或上下文上限也会结束。引擎按输入顺序返回
-结果字典。处理聊天消息时，请先按 [example.py](../../example.py) 的示例套用分词器的聊天模板。
+采样器要求 `temperature > 1e-10`。引擎按输入顺序返回结果字典，每条包含
+`text`、`token_ids` 和 `finish_reason`。[调度器](scheduler.md#单条请求的-kv-容量)按优先级依次判断
+`eos`（`ignore_eos=True` 时跳过）、`max_tokens`、`max_model_len` 和 `kv_capacity`。
+处理聊天消息时，请先按 [example.py](../../example.py) 的示例套用分词器的聊天模板。
 
-手动调度时，`add_request()` 返回请求 ID。`step()` 返回本步完成的
+手动调度时，`add_request()` 返回请求 ID。`step()` 默认返回本步完成的
 `(request_id, output_token_ids)` 列表，以及这些已完成请求的输入和输出长度之和。
+`step(return_finish_reason=True)` 将列表中的每项扩展为
+`(request_id, output_token_ids, finish_reason)`，长度之和保持不变。
 要了解每步实际处理量和首 token 时间，可使用[指标接口](metrics.md)。
 
 ## 推理执行与张量并行

@@ -22,8 +22,8 @@ they can process after the scheduler has assigned decode work.
    current sequence need logits. A prefill-only step can write KV and produce
    zero output tokens. All ranks then skip the LM head, gather and sampling.
 5. Commit computed blocks, advance the cached length, and append sampled tokens.
-   A request releases its blocks on EOS (unless ignored), the output limit or
-   the context limit. The next step can admit more requests.
+   Each finished request releases its block references. The next step can
+   admit more requests.
 
 ### A mixed batch in two steps
 
@@ -84,12 +84,29 @@ This is a shared limit for all ongoing and new prefills in the step.
 With `T = 1024` and `D = 256`, static chunking leaves 768 tokens for prefill.
 Dynamic chunking allows 576. With no decode work, both allow 1024.
 
-## Admission failures and preemption
+## KV capacity per request
 
-Prompts must be nonempty and leave room for at least one output token. The
-output limit must be positive. Each request must fit alone in the KV pool for
-up to `min(prompt_tokens + max_tokens, max_model_len) - 1` cached tokens.
-The final sampled token never needs its own forward pass.
+Let `P` be the prompt length and `C = num_kvcache_blocks * kvcache_block_size`
+the total KV capacity in tokens. With tensor parallelism the engine uses the
+smallest block count across ranks. Before enqueueing the batch, the engine
+requires `0 < P < max_model_len`, `max_tokens > 0` and `P <= C`, even with
+chunking enabled. It reserves no space for future output.
+
+The output can contain up to `min(max_tokens, max_model_len - P, C - P + 1)`
+tokens. The last sampled token needs no forward pass of its own. For example,
+with `P = C = 256`, a request for eight output tokens can still return one.
+
+After each sample, the scheduler records the first applicable `finish_reason`
+in this order.
+
+1. `eos` if the token is EOS and `ignore_eos` is false.
+2. `max_tokens` at the requested output length.
+3. `max_model_len` at the model's effective context limit.
+4. `kv_capacity` if processing the sampled token would exceed `C` even with
+   the whole pool available. The request keeps that token and releases its
+   block references. Other requests continue.
+
+## Admission failures and preemption
 
 With chunking off, only the **uncached suffix** must fit in one step.
 For example, a 257-token prompt fits a 256-token budget if it can reuse the
@@ -103,7 +120,8 @@ When this error interrupts `generate()`, the call also cancels its own remaining
 queued prompts. A [retryable batch preparation failure](architecture.md#recovering-from-a-failed-step)
 preserves pending work for the next `step()`.
 
-The scheduler sizes each chunk from the token budget. If KV space cannot
+Temporary contention for free blocks does not trigger `kv_capacity`.
+The scheduler sizes each chunk from the token budget. If free blocks cannot
 hold the planned chunk, a waiting request stays queued. A running request
 may preempt unscheduled work from the tail, starting with partial prefills.
 It can even preempt itself. Preemption releases blocks, moves the request

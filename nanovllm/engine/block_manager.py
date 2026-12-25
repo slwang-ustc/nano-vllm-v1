@@ -27,6 +27,11 @@ class BlockManager:
         self.free_block_ids: deque[int] = deque(range(num_blocks))
         self.used_block_ids: set[int] = set()
 
+    @property
+    def capacity(self) -> int:
+        """Total KV token slots, including those in use."""
+        return len(self.blocks) * self.block_size
+
     @staticmethod
     def compute_hash(token_ids: list[int], prefix: int = -1) -> int:
         h = xxhash.xxh64()
