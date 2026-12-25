@@ -410,6 +410,64 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(s.last_prefill_tokens, expected)
                 self.drain(s, seqs)
 
+    def test_partial_and_waiting_share_one_dynamic_budget(self):
+        s = scheduler(budget=8, limit=4, dynamic_chunked_prefill=True)
+        a, b, c, d = [submit(s, n, outputs=m) for n, m in [(1, 2), (1, 2), (7, 2), (6, 1)]]
+        self.assertEqual(self.step(s), ([1, 1, 6], [0, 1]))
+        self.assertEqual(list(s.running), [a, b, c])
+        # C still needs its first sample. Its last prompt token and D share four tokens.
+        self.assertEqual(self.step(s), ([1, 1, 1, 3], [0, 1, 2]))
+        self.assertEqual((s.last_decode_tokens, s.prefill_budget, s.last_prefill_tokens), (2, 4, 4))
+        self.assertEqual(list(s.running), [c, d])
+        self.assertEqual(self.step(s), ([1, 3], [0, 1]))
+        self.assertTrue(s.is_finished())
+
+    def test_decode_reclaims_partial_tail_before_another_decode(self):
+        s = scheduler(budget=4, limit=3, size=2, blocks=3, dynamic_chunked_prefill=True)
+        first = submit(s, 2, outputs=2, token=2)
+        second = submit(s, 1, outputs=2, token=3)
+        partial = submit(s, 3, token=4)
+        self.assertEqual(self.step(s), ([2, 1, 1], [0, 1]))
+        self.assertEqual(list(s.running), [first, second, partial])
+        # The first decode needs a new block. The second can finish in its own block.
+        self.assertEqual(self.step(s), ([1, 1], [0, 1]))
+        self.assertEqual(list(s.waiting), [partial])
+        self.assertEqual((s.last_decode_tokens, s.prefill_budget, s.last_prefill_tokens), (2, 1, 0))
+        self.assertEqual(self.step(s), ([3], [0]))
+        self.assertTrue(s.is_finished())
+
+    def test_partial_can_preempt_itself_without_readmitting_waiting_work(self):
+        s = scheduler(budget=3, limit=3, size=2, blocks=2, dynamic_chunked_prefill=True)
+        submit(s, 1, outputs=2, token=2)
+        partial = submit(s, 4, token=3)
+        waiting = submit(s, 1, token=4)
+        self.assertEqual(self.step(s), ([1, 2], [0]))
+        self.assertEqual(self.step(s), ([1], [0]))
+        self.assertEqual((s.last_decode_tokens, s.prefill_budget, s.last_prefill_tokens), (1, 1, 0))
+        self.assertEqual(partial.preemptions, 1)
+        self.assertEqual(list(s.waiting), [partial, waiting])
+        self.assertEqual(self.step(s), ([2], [0]))
+        self.assertEqual(self.step(s), ([1], [0]))
+        self.assertEqual(s.cache_stats["requests"], 3)
+        self.assertEqual(s.cache_stats["cached_tokens"], 0)
+        self.assertTrue(s.is_finished())
+
+    def test_replay_counts_as_decode_only_with_one_token_left(self):
+        for size in (2, 3):
+            with self.subTest(size=size):
+                s = scheduler(budget=2, limit=2, size=size, blocks=2, dynamic_chunked_prefill=True)
+                submit(s, 1, outputs=size + 1, token=2)
+                replay = submit(s, 1, outputs=size + 1, token=3)
+                for _ in range(size):
+                    self.assertEqual(self.step(s), ([1, 1], [0, 1]))
+                self.assertEqual(self.step(s), ([1], [0]))
+                self.assertEqual(list(s.waiting), [replay])
+                self.assertEqual(self.step(s), ([2], []))
+                self.assertEqual(self.step(s), ([size - 1], [0]))
+                expected = (1, 0) if size == 2 else (0, 2)
+                self.assertEqual((s.last_decode_tokens, s.last_prefill_tokens), expected)
+                self.assertTrue(s.is_finished())
+
     def test_all_policy_combinations_under_pressure(self):
         for adaptive, dynamic, limit in product([False, True], [False, True], [1, 5]):
             with self.subTest(adaptive=adaptive, dynamic=dynamic, limit=limit):

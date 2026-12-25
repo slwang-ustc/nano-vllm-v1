@@ -120,7 +120,20 @@ def _exercise(seed: int, *, unbounded: bool) -> dict[str, int]:
                 break
             continue
 
+        # Snapshot decodes before preemption and admission can change the running list.
+        decodes = set()
+        for seq in scheduler.running:
+            if seq.num_completion_tokens and len(seq) - seq.num_cached_tokens == 1:
+                decodes.add(seq)
+            else:
+                assert seq is scheduler.running[-1], "unfinished prefill must be the only partial and last"
         batch = scheduler.schedule()
+        decoded = sum(seq in decodes for seq in batch)
+        assert scheduler.last_decode_tokens == decoded, "incorrect decode accounting after preemption"
+        remaining = scheduler.max_num_batched_tokens - decoded
+        if scheduler.dynamic_chunked_prefill and remaining:
+            remaining = max(1, remaining ** 2 // scheduler.max_num_batched_tokens)
+        assert scheduler.prefill_budget == remaining, "incorrect shared prefill budget"
         _check_ownership(scheduler)
         reads, tokens = _check_batch(scheduler, batch, memory)
         checks += reads

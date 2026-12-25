@@ -25,6 +25,19 @@ they can process after the scheduler has assigned decode work.
    Each finished request releases its block references. The next step can
    admit more requests.
 
+### Why one pass over running requests is enough
+
+At the start of a step, the `running` list holds decodes followed by at most
+one unfinished prefill or replay. An unfinished chunk consumed the entire
+prefill budget, so no later request could enter the batch. Preemption removes
+only unscheduled requests from the tail. Completion preserves the order of
+the remaining requests.
+
+The scheduler walks `running` in order and sets the prefill budget once, at
+the unfinished chunk or at the end of the list if all rows were decodes.
+The chunk and new admissions from `waiting` share that budget. A prompt
+with one token left still counts as prefill until it produces its first output.
+
 ### A mixed batch in two steps
 
 With static chunking, a budget of 256 tokens and an empty cache, enqueue A

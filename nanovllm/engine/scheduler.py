@@ -19,7 +19,7 @@ class Scheduler:
         self.eos = config.eos
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
-        self.running: deque[Sequence] = deque()
+        self.running: list[Sequence] = []
         self._inflight: tuple[Sequence, ...] = ()
         self.reset_stats()
 
@@ -79,27 +79,26 @@ class Scheduler:
         elif self.waiting and usage <= 0.7:
             self.batch_limit = min(self.max_num_seqs, self.batch_limit + max(1, self.max_num_seqs // 32))
 
-    def _schedule_running(self, queue: deque[Sequence], scheduled: list[Sequence], budget: int,
-                          batch_prefixes: dict[int, int],
-                          lower_priority: deque[Sequence] | None = None) -> int:
-        """Append runnable work in order, reclaiming only unscheduled tails."""
+    def _begin_prefill(self, remaining: int) -> int:
+        """Set one shared budget for unfinished prefills and new admissions."""
+        total = self.max_num_batched_tokens
+        self.last_decode_tokens = total - remaining
+        self.prefill_budget = remaining
+        if self.dynamic_chunked_prefill and remaining:
+            self.prefill_budget = max(1, remaining * remaining // total)
+        return self.prefill_budget
+
+    def _reserve_running(self, seq: Sequence, n: int, batch_prefixes: dict[int, int]) -> bool:
+        """Reserve the whole planned chunk, reclaiming only unscheduled tails."""
         bm = self.block_manager
-        while queue and budget:
-            seq = queue[0]
-            # Plan the whole token-budget chunk before checking KV capacity, as
-            # in 357860a. Reclaim unscheduled tails, including our own if needed.
-            n = min(len(seq) - seq.num_cached_tokens, budget)
-            while not bm.can_append(seq, n):
-                victims = lower_priority or queue
-                victim = victims.pop()
-                self.preempt(victim)
-                if victim is seq:
-                    return budget
-            seq.num_new_tokens = n
-            bm.may_append(seq, batch_prefixes)
-            scheduled.append(queue.popleft())
-            budget -= n
-        return budget
+        while not bm.can_append(seq, n):
+            victim = self.running.pop()
+            self.preempt(victim)
+            if victim is seq:
+                return False
+        seq.num_new_tokens = n
+        bm.may_append(seq, batch_prefixes)
+        return True
 
     def _admit(self, scheduled: list[Sequence], budget: int, batch_prefixes: dict[int, int]) -> int:
         bm = self.block_manager
@@ -136,30 +135,29 @@ class Scheduler:
             raise RuntimeError("Finish the current batch before scheduling another step")
         self._update_batch_limit()
         self._previous_preemptions = self.preemptions
-        decode: deque[Sequence] = deque()
-        partial: deque[Sequence] = deque()
-        for seq in self.running:
-            if seq.num_completion_tokens and seq.num_cached_tokens + 1 == len(seq):
-                decode.append(seq)
-            else:
-                partial.append(seq)
-
         scheduled: list[Sequence] = []
         # Only rows already selected for this forward pass can supply new prefixes.
         # The index expires on return, even when execution or validation fails.
         batch_prefixes: dict[int, int] = {}
-        total = self.max_num_batched_tokens
-        remaining = self._schedule_running(decode, scheduled, total, batch_prefixes, partial)
-        self.last_decode_tokens = total - remaining
-        # Scale the remaining budget by its fraction of the original token budget.
-        self.prefill_budget = remaining
-        if self.dynamic_chunked_prefill and remaining:
-            self.prefill_budget = max(1, remaining * remaining // total)
-        budget = self._schedule_running(partial, scheduled, self.prefill_budget, batch_prefixes)
-        self.running.clear()
-        self.running.extend(scheduled)
-        self.running.extend(decode)
-        self.running.extend(partial)
+        budget = self.max_num_batched_tokens
+        in_prefill = False
+        while len(scheduled) < len(self.running) and budget:
+            seq = self.running[len(scheduled)]
+            pending = len(seq) - seq.num_cached_tokens
+            if not seq.num_completion_tokens or pending != 1:
+                # An unfinished chunk spent the previous step's entire prefill
+                # budget, so only the last running sequence can be partial.
+                assert seq is self.running[-1]
+                budget = self._begin_prefill(budget)
+                in_prefill = True
+            n = min(pending, budget)
+            if not self._reserve_running(seq, n, batch_prefixes):
+                break
+            scheduled.append(seq)
+            budget -= n
+
+        if not in_prefill:
+            budget = self._begin_prefill(budget)
         if self.preemptions == self._previous_preemptions:
             budget = self._admit(scheduled, budget, batch_prefixes)
         self.last_prefill_tokens = self.prefill_budget - budget
