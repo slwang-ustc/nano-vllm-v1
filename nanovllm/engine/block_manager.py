@@ -40,33 +40,19 @@ class BlockManager:
         h.update(np.asarray(token_ids, dtype=np.int64).tobytes())
         return h.intdigest()
 
-    def _lookup_blocks(self, seq: Sequence, count: int, batch_prefixes: dict[int, int] | None = None):
+    def get_cached_blocks(self, seq: Sequence, batch_prefixes: dict[int, int] | None = None) -> list[int]:
+        """Match full prefix blocks, leaving at least one input token for the LM head."""
         assert not seq.block_table
+        prefix = []
         h = -1
-        for i in range(count):
+        for i in range((len(seq) - 1) // self.block_size):
             tokens = seq.block(i)
             h = self.compute_hash(tokens, h)
             # Prefer a pinned producer to reclaiming an idle copy of the same prefix.
             block_id = batch_prefixes.get(h) if batch_prefixes else None
             if block_id is None:
                 block_id = self.hash_to_block_id.get(h)
-            yield block_id if block_id is not None and self.blocks[block_id].token_ids == tokens else None
-
-    def missing_prefix_tokens(self, seq: Sequence, count: int) -> int:
-        """How far a producer must write to fill all gaps in the first count blocks."""
-        # Later blocks can survive eviction of an earlier block. Only preflight
-        # may look past a gap. At admission we require a contiguous prefix.
-        missing = 0
-        for i, block_id in enumerate(self._lookup_blocks(seq, count)):
-            if block_id is None:
-                missing = (i + 1) * self.block_size
-        return missing
-
-    def get_cached_blocks(self, seq: Sequence, batch_prefixes: dict[int, int] | None = None) -> list[int]:
-        """Match full prefix blocks, leaving at least one input token for the LM head."""
-        prefix = []
-        for block_id in self._lookup_blocks(seq, (len(seq) - 1) // self.block_size, batch_prefixes):
-            if block_id is None:
+            if block_id is None or self.blocks[block_id].token_ids != tokens:
                 break
             prefix.append(block_id)
         return prefix

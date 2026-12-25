@@ -64,10 +64,6 @@ class EngineMetrics:
         if self.detailed:
             self.pending[seq.seq_id] = _Request(arrival)
 
-    def cancel(self, request_id: int):
-        self.pending.pop(request_id, None)
-        self.cancelled += 1
-
     def cancel_pending(self):
         self.pending.clear()
         self.cancelled = self.accepted - self.finished

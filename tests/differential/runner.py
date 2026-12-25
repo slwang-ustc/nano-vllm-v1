@@ -17,6 +17,7 @@ from nanovllm.sampling_params import SamplingParams
 from nanovllm.utils.context import get_context, reset_context, set_context
 
 from .reference import BASE, source
+from .scheduler import check_legacy_limits
 
 
 def _cpu(values, dtype=torch.int32):
@@ -42,24 +43,28 @@ def _original_runner():
 
 
 def _workload(rng, size):
-    engine = Scheduler(SimpleNamespace(
+    config = SimpleNamespace(
         kvcache_block_size=size, max_model_len=size * 12, num_kvcache_blocks=rng.randint(8, 20),
         max_num_batched_tokens=rng.randint(size // 3, size * 6), max_num_seqs=rng.randint(1, 10),
         adaptive_batching=rng.choice((False, True)), chunked_prefill=True,
         dynamic_chunked_prefill=rng.choice((False, True)), eos=-1,
-    ))
+    )
+    rejected = check_legacy_limits(config)
+    config.max_num_seqs = min(config.max_num_seqs, config.max_num_batched_tokens)
+    engine = Scheduler(config)
     prefix = [rng.randint(1, 100_000) for _ in range(7 * size)]
     for _ in range(rng.randint(3, 15)):
         length = rng.randint(1, 7 * size)
         shared = min(length, size * rng.choice((1, 2, 3, 4, 0)))
         tokens = prefix[:shared] + [rng.randint(1, 100_000) for _ in range(length - shared)]
         engine.add(Sequence(tokens, SamplingParams(ignore_eos=True, max_tokens=rng.randint(1, min(size, 14)))))
-    return engine
+    return engine, rejected
 
 
 def _compare(rng, old, runner, head, stats):
     size = rng.choice((4, 8, 32, 256, 512))
-    engine = _workload(rng, size)
+    engine, rejected = _workload(rng, size)
+    stats["rejected_config"] += int(rejected)
     old.block_size = runner.block_size = size
     slots = {}
     for _ in range(10_000):

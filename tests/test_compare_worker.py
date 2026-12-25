@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
-from benchmarks.engine_compare.worker import check_sources, cuda_uuid, measure, read_cases, reset
+from benchmarks.engine_compare.worker import check_sources, cuda_uuid, engine_settings, measure, read_cases, reset
 from benchmarks.runner import SimulationClock
 from benchmarks.workload import workload_fingerprint
 from nanovllm import LLM, SamplingParams
@@ -22,11 +22,21 @@ class CompareWorkerTests(unittest.TestCase):
     def setUp(self):
         self.clock = SimulationClock()
         self.engine = LLM.simulated(clock=self.clock, advance=self.clock.advance,
-                                    max_num_seqs=8, max_num_batched_tokens=4,
+                                    max_num_seqs=4, max_num_batched_tokens=4,
                                     num_kvcache_blocks=16, chunked_prefill=True)
         self.addCleanup(self.engine.exit)
         self.engine.model_runner.config = self.engine._scheduler_config
         self.syncs = []
+
+    def test_only_v1_receives_chunked_settings_for_preflight_and_execution(self):
+        for limit in (256, 1024):
+            original = engine_settings("A", limit)
+            v1 = engine_settings("B", limit)
+            self.assertNotIn("chunked_prefill", original)
+            self.assertTrue(v1["chunked_prefill"])
+            self.assertEqual(v1["max_num_seqs"], limit)
+            self.assertLess(v1["max_num_batched_tokens"], v1["max_model_len"])
+            self.assertEqual({k: v1[k] for k in original}, original)
 
     def trial(self, *requests, name="S1"):
         case = dict(case=name, offline=name.startswith("D"), requests=requests)

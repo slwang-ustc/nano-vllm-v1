@@ -66,7 +66,16 @@ def versions():
                 dependencies={p: version(p) for p in packages})
 
 
-def verify(repo, model, max_seqs=256):
+def engine_settings(engine, max_seqs):
+    if engine not in ("A", "B"):
+        raise ValueError(f"Unknown engine {engine}")
+    settings = dict(SETTINGS, max_num_seqs=max_seqs)
+    if engine == "B":
+        settings.update(V1_SETTINGS)
+    return settings
+
+
+def verify(engine, repo, model, max_seqs):
     """Compare the runtime and parsed local model before allocating any GPU."""
     os.environ.update(CUDA_VISIBLE_DEVICES="", NVIDIA_VISIBLE_DEVICES="none", HF_HUB_OFFLINE="1")
     repo = Path(repo).resolve(strict=True)
@@ -78,7 +87,7 @@ def verify(repo, model, max_seqs=256):
 
     if torch.cuda.device_count():
         raise RuntimeError("CPU preflight requires a disabled device mask")
-    config = Config(model, max_num_seqs=max_seqs, **SETTINGS)
+    config = Config(model, **engine_settings(engine, max_seqs))
     hf = config.hf_config
     if (getattr(hf, "dtype", None) != torch.bfloat16 or hf.torch_dtype != hf.dtype
             or hf.model_type != "qwen3" or config.max_model_len != SETTINGS["max_model_len"]):
@@ -300,9 +309,7 @@ def run(path):
     if cuda_uuid(device.uuid) != UUID(job["uuid"][4:]):
         raise RuntimeError("CUDA device UUID mismatch")
 
-    settings = dict(SETTINGS, max_num_seqs=job["max_num_seqs"])
-    if job["engine"] == "B":
-        settings.update(V1_SETTINGS)
+    settings = engine_settings(job["engine"], job["max_num_seqs"])
     started = time.perf_counter()
     engine = package.LLM(job["model"], **settings)
     atexit.unregister(engine.exit)
@@ -349,11 +356,11 @@ def run(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (4, 5) and sys.argv[1] == "--check":
+    if len(sys.argv) == 6 and sys.argv[1] == "--check":
         with redirect_stdout(sys.stderr):
-            details = verify(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) == 5 else 256)
+            details = verify(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]))
         print(json.dumps(details, sort_keys=True, allow_nan=False))
     elif len(sys.argv) == 2:
         run(Path(sys.argv[1]))
     else:
-        raise SystemExit("Expected JOB.json or --check REPO MODEL [MAX_SEQS]")
+        raise SystemExit("Expected JOB.json or --check ENGINE REPO MODEL MAX_SEQS")

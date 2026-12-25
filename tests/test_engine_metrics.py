@@ -61,7 +61,7 @@ class EngineMetricsTests(unittest.TestCase):
         json.dumps([stats, a, b], allow_nan=False)
 
     def test_reset_preserves_prefix_but_not_counters(self):
-        engine = self.engine(dynamic_chunked_prefill=True, max_num_batched_tokens=128)
+        engine = self.engine(dynamic_chunked_prefill=True, max_num_batched_tokens=128, max_num_seqs=1)
         tokens = list(range(513))
         sp = SamplingParams(max_tokens=1)
         self.assertEqual(engine.generate([tokens], sp, False),
@@ -122,7 +122,7 @@ class EngineMetricsTests(unittest.TestCase):
         engine.exit()
 
     def test_invalid_request_does_not_pollute_metrics(self):
-        engine = self.engine(max_num_batched_tokens=3)
+        engine = self.engine(max_num_batched_tokens=4, max_model_len=4, max_num_seqs=2)
         for prompt in ([], [1, 2, 3, 4], "text"):
             with self.assertRaises(ValueError):
                 engine.add_request(prompt, SamplingParams())

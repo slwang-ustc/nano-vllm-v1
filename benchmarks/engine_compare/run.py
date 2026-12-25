@@ -80,8 +80,8 @@ def preflight(baseline, model, suite="standard"):
             raise ValueError("Expected a dense Qwen3 checkpoint with separate lm_head and 4096 context")
         env = dict(os.environ, **ENV, CUDA_VISIBLE_DEVICES="", NVIDIA_VISIBLE_DEVICES="none")
         checks = [json.loads(subprocess.check_output(
-            [sys.executable, "-I", "-B", str(WORKER), "--check", e["repo"], str(model), str(limit)],
-            env=env, text=True, timeout=120)) for e in engines.values()]
+            [sys.executable, "-I", "-B", str(WORKER), "--check", name, e["repo"], str(model), str(limit)],
+            env=env, text=True, timeout=120)) for name, e in engines.items()]
         if checks[0] != checks[1]:
             raise RuntimeError("Different model configuration or runtime in isolated CPU checks")
         manifest.update(model=info, runtime=checks[0], executable=sys.executable, env=ENV,

@@ -64,7 +64,7 @@ python serving_bench.py --simulate --num-requests 16 --warmup-requests 2 \
 | 扫描参数 | 限制 |
 |---|---|
 | `--request-rate-list` | 仅在线入口可用。`0` 和 `inf` 合并为一种突发设置。 |
-| `--max-num-batched-tokens-list`、`--max-num-seqs-list` | 引擎的两项硬上限，均为正整数。 |
+| `--max-num-batched-tokens-list`、`--max-num-seqs-list` | 每组预算须覆盖并发上限，关闭分块时还须覆盖上下文上限。任一组合无效，整份计划在执行前被拒绝。 |
 | `--input-len-list`、`--output-len-list` | 固定长度，也可写成 `--random-input-len-list` 和 `--random-output-len-list`。 |
 | `--num-kvcache-blocks-list` | 仅模拟可用，每块容纳 256 个 token。 |
 | `--tensor-parallel-size-list`、`--gpu-memory-utilization-list` | GPU 实验从 1–8 中选择支持的 TP 并行度，显存比例取值为 (0, 1]。 |

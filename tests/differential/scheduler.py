@@ -1,11 +1,12 @@
 """Compare admissions, block tables, selected rows and preemption order step by step."""
 from collections import Counter
+from contextlib import redirect_stdout
 from itertools import product
 from random import Random
 from types import SimpleNamespace
 from typing import NamedTuple
 
-from nanovllm.engine.scheduler import PromptBudgetError, Scheduler
+from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.sampling_params import SamplingParams
 
@@ -61,6 +62,22 @@ def replay(seed):
 
 
 CASES = {"static": static, "staggered": staggered, "replay": replay}
+
+
+def check_legacy_limits(cfg):
+    """Verify each obsolete fixture is rejected for the right reason before adapting it."""
+    if cfg.max_num_batched_tokens < cfg.max_num_seqs:
+        required = "max_num_seqs"
+    elif not (cfg.chunked_prefill or cfg.dynamic_chunked_prefill) and cfg.max_num_batched_tokens < cfg.max_model_len:
+        required = "max_model_len"
+    else:
+        return False
+    try:
+        Scheduler(cfg)
+    except ValueError as error:
+        assert "max_num_batched_tokens" in str(error) and required in str(error), str(error)
+        return True
+    raise AssertionError(f"Invalid configuration accepted: {cfg}")
 
 
 class Step(NamedTuple):
@@ -136,7 +153,9 @@ def trace(classes, config, requests, *, echo, observed=None):
 
 def _reference_trace(reference, cfg, requests, echo):
     try:
-        return trace(reference, cfg, requests, echo=echo)
+        # The historical scheduler prints a line whenever a sequence reaches its context limit.
+        with redirect_stdout(None):
+            return trace(reference, cfg, requests, echo=echo)
     except AssertionError as exc:
         # Only the two known assertions in the pinned original are recoverable.
         tb = exc.__traceback__
@@ -148,19 +167,22 @@ def _reference_trace(reference, cfg, requests, echo):
         return None
 
 
-def compare(reference, suite, seed):
+def compare(reference, suite, seed, *, counts=None):
     cfg, requests = CASES[suite](seed)
+    if check_legacy_limits(cfg):
+        # Keep the original requests and use the same legal limits on both sides.
+        # Every unchunked history must fit, including the last requested output.
+        if counts is not None:
+            counts["rejected_config"] += 1
+        cfg = SimpleNamespace(**vars(cfg))
+        cfg.max_num_batched_tokens = max(cfg.max_num_batched_tokens, cfg.max_num_seqs,
+                                         max(r.length + r.outputs for r in requests))
+        cfg.max_model_len = cfg.max_num_batched_tokens
     echo = suite != "static"
     expected = _reference_trace(reference, cfg, requests, echo)
     observed = {}
     try:
         actual = trace((Scheduler, Sequence, SamplingParams), cfg, requests, echo=echo, observed=observed)
-    except PromptBudgetError as exc:
-        if (expected is None and not cfg.chunked_prefill
-                and any(seq.seq_id == exc.request_id and requests[i].length > cfg.max_num_batched_tokens
-                        for seq, i in observed.items())):
-            return "rejected_budget"
-        raise
     except _PromptTooLong:
         if expected is None:
             return "rejected_capacity"
@@ -189,7 +211,8 @@ def run_comparisons(suite, seeds):
     counts = Counter()
     for seed in seeds:
         try:
-            counts[compare(reference, suite, seed)] += 1
+            result = compare(reference, suite, seed, counts=counts)
+            counts[result] += 1
         except Exception as error:
             raise AssertionError(f"Replay with --suite {suite} --seed {seed}\n{error}") from error
     return dict(counts)

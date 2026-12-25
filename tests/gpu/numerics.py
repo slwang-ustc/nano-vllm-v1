@@ -48,7 +48,7 @@ def text_cases(model, filename, target_tokens=None):
             split = max(1, len(ids) - target_tokens)
             if len(ids) < 2 or split > 2048:
                 raise ValueError(f"Line {line_no}: need at least 2 tokens and a prompt of at most 2048 tokens")
-            cases.append(Case(f"text-{line_no:04d}", [ids[:split]], [ids[split:]], max_seqs=1))
+            cases.append(Case(f"text-{line_no:04d}", [ids[:split]], [ids[split:]], max_seqs=1, chunked=True))
     if not cases:
         raise ValueError("The text file contains no usable lines")
     return cases
@@ -58,4 +58,4 @@ def controls(case):
     """One fresh, unchunked request per original row, with identical targets."""
     for i, (prompt, tokens) in enumerate(zip(case.prompts, case.outputs, strict=True)):
         yield Case(f"isolated-{case.name}-{i}", [prompt], [tokens],
-                   budget=max(1, len(prompt)), max_seqs=1)
+                   budget=len(prompt) + len(tokens), max_seqs=1)

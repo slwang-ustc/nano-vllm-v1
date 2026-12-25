@@ -51,7 +51,7 @@ class EngineRecoveryTests(unittest.TestCase):
         self.assertEqual(stats["kv_blocks_used"], 0)
 
     def test_retry_pure_chunk_after_an_earlier_chunk(self):
-        engine = self.engine(chunked_prefill=True, max_num_batched_tokens=128)
+        engine = self.engine(chunked_prefill=True, max_num_batched_tokens=128, max_num_seqs=1)
         engine.add_request([2] * 300, SamplingParams(max_tokens=1))
         engine.step()
         engine.model_runner.advance = Mock(side_effect=[RuntimeError("temporary"), None, None])
@@ -137,8 +137,8 @@ class EngineRecoveryTests(unittest.TestCase):
                 engine.exit()
                 self.assertEqual(runner.call.call_count, 1)
 
-    def test_revalidate_evicted_prefix_without_stranding_following_requests(self):
-        engine = self.engine(max_num_batched_tokens=256, num_kvcache_blocks=2, max_num_seqs=1)
+    def test_recompute_evicted_prefix_without_stranding_following_requests(self):
+        engine = self.engine(max_num_batched_tokens=258, max_model_len=258, num_kvcache_blocks=2, max_num_seqs=1)
         one = SamplingParams(max_tokens=1)
         engine.generate([[5] * 256], one, False)
         # Two unrelated blocks evict the only copy before its queued consumer runs.
@@ -148,31 +148,48 @@ class EngineRecoveryTests(unittest.TestCase):
         last = engine.add_request([9], one)
         engine.step()
         engine.step()
-        with self.assertRaisesRegex(ValueError, f"Request {expired}"):
-            engine.step()
+        self.assertEqual(engine.step()[0], [(expired, [1])])
+        self.assertEqual(engine.get_metrics()["last_step"]["prefill_tokens"], 257)
         self.assertEqual(engine.step()[0], [(last, [1])])
         self.assertTrue(engine.is_finished())
         self.assertFalse(engine._metrics.pending)
-        self.assertEqual(engine.get_metrics()["cancelled_requests"], 1)
+        self.assertEqual(engine.get_metrics()["cancelled_requests"], 0)
 
-    def test_unavailable_predicted_prefix_cancels_remaining_generate_prompts(self):
-        engine = self.engine(max_num_batched_tokens=256, num_kvcache_blocks=2)
+    def test_nonmatching_decode_does_not_cancel_remaining_generate_prompts(self):
+        engine = self.engine(max_num_batched_tokens=258, max_model_len=258, max_num_seqs=3, num_kvcache_blocks=2)
         one = SamplingParams(max_tokens=1)
         # The first request emits a 1, not the 9 needed by the second.
-        with self.assertRaisesRegex(ValueError, "max_num_batched_tokens"):
-            engine.generate([[2] * 255, [2] * 255 + [9, 3], [8]],
-                            [SamplingParams(max_tokens=2), one, one], False)
+        results = engine.generate([[2] * 255, [2] * 255 + [9, 3], [8]],
+                                  [SamplingParams(max_tokens=2), one, one], False)
+        self.assertEqual([result["token_ids"] for result in results], [[1, 1], [1], [1]])
+        self.assertEqual(engine.get_metrics()["scheduled_prefill_tokens"], 513)
         self.assertTrue(engine.is_finished())
         self.assertFalse(engine._metrics.pending)
-        self.assertEqual(engine.get_metrics()["cancelled_requests"], 2)
+        self.assertEqual(engine.get_metrics()["cancelled_requests"], 0)
         self.assertEqual(len(engine.generate([[1]], one, False)), 1)
 
-    def test_impossible_prefix_fails_before_batch_is_enqueued(self):
-        engine = self.engine(max_num_batched_tokens=256)
-        with self.assertRaises(ValueError):
-            engine.generate([[1] * 256, [2] * 257], SamplingParams(max_tokens=1), False)
-        self.assertEqual(engine.get_metrics()["accepted_requests"], 0)
+    def test_failed_submission_keeps_existing_work_and_allows_more(self):
+        engine = self.engine(max_model_len=257)
+        params = SamplingParams(max_tokens=1)
+        first = engine.add_request([3], params)
+        before = engine.get_metrics()
+        with self.assertRaisesRegex(ValueError, "max_model_len"):
+            engine.generate([[1] * 256, [1] * 257, [2]], params, False)
+        self.assertEqual(engine.get_metrics(), before)
+        self.assertEqual(list(engine._metrics.pending), [first])
+        last = engine.add_request([4], params)
+        self.assertEqual(engine.step()[0], [(first, [1]), (last, [1])])
         self.assertTrue(engine.is_finished())
+
+    def test_empty_submission_does_not_consume_a_waiters_output(self):
+        engine = self.engine()
+        params = SamplingParams(max_tokens=1)
+        first = engine.add_request([3], params)
+        before = engine.get_metrics()
+        self.assertEqual(engine.generate([], params, False), [])
+        self.assertEqual(engine.generate([], [], False), [])
+        self.assertEqual(engine.get_metrics(), before)
+        self.assertEqual(engine.step()[0], [(first, [1])])
 
     def test_progress_import_failure_leaves_no_requests(self):
         engine = self.engine()
@@ -195,6 +212,7 @@ class EngineRecoveryTests(unittest.TestCase):
             group.return_value.close.assert_called_once()
 
     def test_generate_can_use_an_earlier_prompt_in_the_same_submission(self):
-        engine = self.engine(max_num_batched_tokens=256)
+        engine = self.engine(max_num_batched_tokens=258, max_model_len=258, max_num_seqs=2)
         engine.generate([[1] * 256, [1] * 257], SamplingParams(max_tokens=1), False)
         self.assertEqual(engine.get_metrics()["scheduled_prefill_tokens"], 257)
+        self.assertEqual(engine.get_metrics()["cache"]["intra_batch_tokens"], 256)

@@ -18,7 +18,7 @@ from nanovllm import LLM, SamplingParams
 clock = SimulationClock()
 llm = LLM.simulated(
     clock=clock, advance=clock.advance, enable_metrics=True,
-    chunked_prefill=True, max_num_batched_tokens=128,
+    chunked_prefill=True, max_num_batched_tokens=128, max_num_seqs=1,
 )
 try:
     request_id = llm.add_request([7] * 300, SamplingParams(max_tokens=3))
@@ -73,7 +73,7 @@ finally:
 
 | 字段 | 解读方法 |
 |---|---|
-| `accepted_requests`、`completed_requests`、`cancelled_requests` | 已入队、已完成、入队后被取消的请求数。入队前拒绝的请求不计入。 |
+| `accepted_requests`、`completed_requests`、`cancelled_requests` | 已入队、已完成、关闭引擎时仍未完成的请求数。整批校验失败时三项均不变。 |
 | `kv_capacity_requests`、`kv_capacity_rate` | 以 `finish_reason="kv_capacity"` 结束的请求数及其占 `completed_requests` 的比例。尚无请求完成时比例为零。 |
 | `requests_per_s`、`output_tokens_per_s`、`total_tokens_per_s` | 分别用完成请求数、生成 token 数、原始输入与生成 token 总数除以经过的秒数。请求完成时累计输入，每生成一个 token 就累计一次输出。 |
 | `scheduled_prefill_tokens`、`scheduled_decode_tokens` | 实际参与调度的 token 数。缓存复用会减少计算量，重算会增加计算量。 |

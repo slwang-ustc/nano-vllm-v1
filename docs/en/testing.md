@@ -70,6 +70,16 @@ from the start. The [two-layer Qwen3 test](../../tests/test_qwen3_cpu.py)
 uses synthetic weights and CPU attention to compare paged logits with independent dense
 recomputation. See the [hardware validation checklist](architecture.md) for real kernels and performance.
 
+Some historical settings violate the [current limits](scheduler.md#configuration-and-submission-checks).
+The tests verify that the original configuration fails for the expected reason,
+then replay the same requests, arrivals and random draws. For affected cases in
+the first three suites, both schedulers use the maximum of the original budget,
+sequence limit and longest input plus output as their budget and context limit.
+`state` raises the budget to cover the context when chunking is off. Both
+`state` and `runner` cap the sequence limit at the budget. The top-level
+`rejected_config` count tracks the extra checks separately, counting each
+`state` variant independently. All cases still contribute replay results.
+
 ## Investigate a difference
 
 ```bash
@@ -84,7 +94,7 @@ Unexpected differences exit with a nonzero status. Use the suite and seed from t
 failure message to replay the case. In scheduling comparisons, `exact` means the
 traces match. `exact_with_unsampled_steps` includes chunks with no sampling.
 For known assertions in `357860a`, the report distinguishes full recovery
-(`recovered`), budget rejection (`rejected_budget`), prompts larger than the KV
+(`recovered`), prompts larger than the KV
 pool (`rejected_capacity`) and completed workloads with at least one
 [capacity truncation](scheduler.md#kv-capacity-per-request) (`truncated_capacity`).
 A new assertion, truncation or failure to finish a previously valid workload

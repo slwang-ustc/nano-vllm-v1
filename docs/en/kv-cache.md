@@ -15,7 +15,7 @@ uses the real block manager with synthetic tokens and a virtual clock.
 ```bash
 python serving_bench.py --simulate --num-requests 3 --request-rate 0 \
     --warmup-requests 0 --random-input-len 513 --shared-prefix-len 512 \
-    --random-output-len 8 --max-num-batched-tokens 2048 \
+    --random-output-len 8 --max-model-len 2048 --max-num-batched-tokens 2048 \
     --max-num-seqs-list 1 2 3
 ```
 
@@ -68,9 +68,9 @@ once the second half is scheduled to finish the block.
 1. **Look up.** The [block manager](../../nanovllm/engine/block_manager.py)
    hashes each complete block's token IDs together with the previous block's
    hash. It looks in the current batch's temporary index first, then in the
-   global index of committed blocks. At admission it verifies token IDs and
-   stops at the first miss. The earlier [budget check](scheduler.md#admission-failures-and-preemption)
-   may look past a gap to find how much prefix an earlier request must supply.
+   global index of committed blocks. At [admission](scheduler.md#waiting-and-preemption)
+   it verifies token IDs and stops at the first miss. Enqueueing checks prompt
+   length and total capacity. Prefix matches determine the work for this step.
 2. **Reserve.** Pin matching blocks before taking free slots. An active hit
    increments the reference count. An idle hit also leaves the free queue.
    For `c` cached tokens and `n` tokens to process, the sequence needs

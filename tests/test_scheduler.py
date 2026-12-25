@@ -9,9 +9,9 @@ from nanovllm.engine.sequence import Sequence
 from nanovllm.sampling_params import SamplingParams
 
 
-def scheduler(*, budget=1024, blocks=32, size=256, limit=16, **flags):
+def scheduler(*, budget=4096, blocks=32, size=256, limit=16, model_len=4096, **flags):
     return Scheduler(SimpleNamespace(
-        max_model_len=4096, max_num_batched_tokens=budget, max_num_seqs=limit,
+        max_model_len=model_len, max_num_batched_tokens=budget, max_num_seqs=limit,
         num_kvcache_blocks=blocks, kvcache_block_size=size, eos=-1, **flags,
     ))
 
@@ -95,14 +95,14 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.step(s), ([1, 255], [0]))
         self.assertEqual(self.step(s), ([1, 45], [0, 1]))
         self.assertEqual((s.last_decode_tokens, s.last_prefill_tokens), (1, 45))
-        s = scheduler(chunked_prefill=True)
+        s = scheduler(budget=1024, chunked_prefill=True)
         submit(s, 1025)
         self.assertEqual(self.step(s), ([1024], []))
         self.assertEqual(self.step(s), ([1], [0]))
 
     def test_cold_rejections_and_single_request_kv_limit(self):
-        s = scheduler(budget=1024)
-        for length, outputs in [(0, 1), (1, 0), (1025, 1), (4096, 1)]:
+        s = scheduler(budget=1024, model_len=1024)
+        for length, outputs in [(0, 1), (1, 0), (1024, 1), (1025, 1)]:
             with self.subTest(length=length, outputs=outputs), self.assertRaises(ValueError):
                 submit(s, length, outputs)
         self.assertTrue(s.is_finished())
@@ -110,6 +110,63 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "KV cache"):
             submit(s, 257)
         self.drain(s, [submit(s, 256)])
+
+    def test_add_single_list_and_empty_preserves_order(self):
+        s = scheduler(size=512)
+        seqs = [Sequence([i], SamplingParams(max_tokens=1)) for i in range(4)]
+        s.add(seqs[0])
+        s.add([])
+        s.add(seqs[1:3])
+        s.add([seqs[3]])
+        self.assertEqual(list(s.waiting), seqs)
+        self.assertTrue(all(seq.block_size == 512 and not seq.block_table for seq in seqs))
+        self.assertEqual(self.step(s), ([1] * 4, list(range(4))))
+        self.assertTrue(s.is_finished())
+
+    def test_add_validates_whole_list_before_mutating_sequences_or_queue(self):
+        for chunked, index, error in product((False, True), range(3), ("KV cache", "max_model_len")):
+            with self.subTest(chunked=chunked, index=index, error=error):
+                blocks, model_len = (1, 1024) if error == "KV cache" else (2, 513)
+                s = scheduler(size=512, blocks=blocks, model_len=model_len, chunked_prefill=chunked)
+                existing = submit(s, 1)
+                seqs = [Sequence([i] * (513 if i == index else 512)) for i in range(3)]
+                with self.assertRaisesRegex(ValueError, error):
+                    s.add(seqs)
+                self.assertEqual(list(s.waiting), [existing])
+                self.assertTrue(all(q.block_size == 256 and not q.block_table for q in seqs))
+                self.assertFalse(s.block_manager.used_block_ids)
+                self.assertFalse(any(s.cache_stats.values()))
+                self.drain(s, [existing])
+
+    def test_add_rejects_non_sequences_before_changing_block_size(self):
+        s = scheduler(size=512)
+        seq = Sequence([1])
+        with self.assertRaises(TypeError):
+            s.add([seq, [2]])
+        self.assertEqual(seq.block_size, 256)
+        self.assertTrue(s.is_finished())
+
+    def test_add_accepts_prompt_at_capacity_and_one_below_model_limit(self):
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                s = scheduler(blocks=1, model_len=257, budget=257, chunked_prefill=chunked)
+                seq = Sequence([1] * 256, SamplingParams(max_tokens=100))
+                s.add([seq])
+                self.assertEqual(self.step(s), ([256], [0]))
+                self.assertEqual(seq.finish_reason, "max_model_len")
+                self.assertTrue(s.is_finished())
+
+    def test_unchunked_waiting_head_blocks_shorter_follower(self):
+        s = scheduler(budget=6, model_len=6, limit=4)
+        for token in (1, 2):
+            submit(s, 1, outputs=2, token=token)
+        self.assertEqual(self.step(s), ([1, 1], [0, 1]))
+        head, tail = submit(s, 5), submit(s, 1)
+        self.assertEqual(self.step(s), ([1, 1], [0, 1]))
+        self.assertEqual(list(s.waiting), [head, tail])
+        self.assertFalse(head.block_table)
+        self.assertEqual(self.step(s), ([5, 1], [0, 1]))
+        self.assertTrue(s.is_finished())
 
     def test_kv_capacity_and_finish_priority(self):
         # prompt, requested output, model limit, EOS step, ignore EOS, actual output, reason
@@ -131,8 +188,7 @@ class SchedulerTests(unittest.TestCase):
         ]
         for p, requested, limit, eos_at, ignore, count, reason in cases:
             with self.subTest(p=p, requested=requested, limit=limit, eos_at=eos_at, ignore=ignore):
-                s = scheduler(blocks=1)
-                s.max_model_len = limit
+                s = scheduler(blocks=1, model_len=limit)
                 seq = Sequence([7] * p, SamplingParams(max_tokens=requested, ignore_eos=ignore))
                 s.add(seq)
                 self.assertFalse(seq.block_table)
@@ -188,7 +244,7 @@ class SchedulerTests(unittest.TestCase):
         for size in (256, 512):
             for n in (128, size - 1, size, size + 1, size * 2, size * 2 + 1):
                 with self.subTest(size=size, n=n):
-                    s = scheduler(size=size, budget=2048)
+                    s = scheduler(size=size, budget=2048, model_len=2048)
                     warm = submit(s, n)
                     self.assertEqual(warm.block_size, size)
                     self.step(s)
@@ -285,9 +341,13 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(s.cache_stats["intra_batch_tokens"], 256)
         self.assertFalse(s.block_manager.used_block_ids)
 
-    def test_preempted_sequence_can_replay_beyond_unchunked_budget(self):
-        s = scheduler(size=2, blocks=3, budget=2)
+    def test_preempted_sequence_replays_whole_history_without_chunking(self):
+        s = scheduler(size=2, blocks=3, budget=7, limit=2, model_len=7)
         seqs = [submit(s, 1, outputs=6, token=i) for i in (2, 3)]
+        for _ in range(6):
+            self.step(s)
+        self.assertEqual(list(s.waiting), [seqs[1]])
+        self.assertEqual(self.step(s), ([3], [0]))
         self.drain(s, seqs)
         self.assertGreater(seqs[1].preemptions, 0)
         self.assertEqual(s.cache_stats["prompt_tokens"], 2)
@@ -339,7 +399,7 @@ class SchedulerTests(unittest.TestCase):
     def test_dynamic_prefill_budget_falls_with_decode_pressure(self):
         for decodes, expected in [(0, 8), (4, 2), (7, 1), (8, 0)]:
             with self.subTest(decodes=decodes):
-                s = scheduler(budget=8, dynamic_chunked_prefill=True)
+                s = scheduler(budget=8, limit=8, dynamic_chunked_prefill=True)
                 seqs = [submit(s, 1, outputs=2) for _ in range(decodes)]
                 if seqs:
                     self.step(s)
@@ -351,7 +411,7 @@ class SchedulerTests(unittest.TestCase):
                 self.drain(s, seqs)
 
     def test_all_policy_combinations_under_pressure(self):
-        for adaptive, dynamic, limit in product([False, True], [False, True], [1, 8]):
+        for adaptive, dynamic, limit in product([False, True], [False, True], [1, 5]):
             with self.subTest(adaptive=adaptive, dynamic=dynamic, limit=limit):
                 s = scheduler(blocks=3, size=4, budget=5, limit=limit, chunked_prefill=True,
                               adaptive_batching=adaptive, dynamic_chunked_prefill=dynamic)

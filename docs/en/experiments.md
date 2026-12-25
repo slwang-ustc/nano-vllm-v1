@@ -67,7 +67,7 @@ python serving_bench.py --simulate --num-requests 16 --warmup-requests 2 \
 | Axis | Constraint |
 |---|---|
 | `--request-rate-list` | Serving only. `0` and `inf` count as one burst setting. |
-| `--max-num-batched-tokens-list`, `--max-num-seqs-list` | Positive hard limits per engine. |
+| `--max-num-batched-tokens-list`, `--max-num-seqs-list` | Each token budget must cover the sequence limit and, without chunking, the context limit. Any invalid combination stops the entire plan before execution. |
 | `--input-len-list`, `--output-len-list` | Fixed lengths. The longer aliases are `--random-input-len-list` and `--random-output-len-list`. |
 | `--num-kvcache-blocks-list` | Simulation only. Each block holds 256 tokens. |
 | `--tensor-parallel-size-list`, `--gpu-memory-utilization-list` | For GPU runs, use supported TP sizes in 1–8 and memory fractions in (0, 1]. |

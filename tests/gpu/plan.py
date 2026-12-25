@@ -81,7 +81,7 @@ def settings(stage, model, indices, fraction):
     seqs = {"graph": 32, "large": 64, "memory": 32, "bench": 32}.get(stage, 8)
     return dict(max_num_seqs=seqs, max_model_len=limit, gpu_memory_utilization=fraction,
                 max_num_batched_tokens=16384 if stage == "large" else 2048,
-                kvcache_block_size=256, enable_metrics=True)
+                chunked_prefill=stage != "large", kvcache_block_size=256, enable_metrics=True)
 
 
 def offline_check(stage=None, *, model=None, text_file=None, target_tokens=None, isolated=False):

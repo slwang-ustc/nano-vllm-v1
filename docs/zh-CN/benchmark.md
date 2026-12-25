@@ -17,8 +17,12 @@
 | 默认负载 | 256 个请求，输入和输出长度分别在 100–1024 个 token 之间独立均匀采样 | 256 个请求，每个输入 128、输出 128 个 token |
 | 到达方式 | 整批同时提交 | 默认按泊松过程到达，平均每秒 8 个请求 |
 | 预热请求数 / 随机种子 | 1 / 0 | 50 / 100 |
-| 每步 token 预算 / 最大运行序列数 | 16384 / 512 | 2048 / 2048 |
+| 每步 token 预算 / 最大运行序列数 | 16384 / 512 | 40960 / 2048 |
 | 请求的上下文上限 | 4096 | 40960 |
+
+表中采用默认的非分块策略。省略 `--max-num-batched-tokens` 时，离线从 16384 起算，
+在线从 2048 起算，逐个参数点提高到满足[预算约束](scheduler.md#配置与入队检查)的值。
+在线默认上下文为 40960，开启分块后，默认预算降至 2048。
 
 **CPU 模拟**使用真实调度器和 KV 块管理器，输出为合成 token。每步虚拟时间增加 1 ms，
 本步每个调度的 token 再增加 0.01 ms，空闲时直接推进到下次到达。可用它核对调度决策和计数。
@@ -54,7 +58,7 @@ python serving_bench.py --simulate --num-requests 32 --request-rate 0 \
 ```bash
 python bench.py --simulate --num-requests 20 --seed 33 \
     --length-mix 32:8:60 257:16:30 513:32:10 \
-    --chunked-prefill --max-num-batched-tokens 128 \
+    --chunked-prefill --max-num-batched-tokens 128 --max-num-seqs 16 \
     --json-output /tmp/nanovllm-offline.json
 ```
 
@@ -70,7 +74,7 @@ python bench.py --simulate --num-requests 20 --seed 33 \
 python serving_bench.py --simulate --num-requests 32 --warmup-requests 0 \
     --input-len-distribution uniform --min-input-len 64 --max-input-len 1024 \
     --output-len-distribution uniform --min-output-len 1 --max-output-len 32 \
-    --chunked-prefill --max-num-batched-tokens 128 --record-steps \
+    --chunked-prefill --max-num-batched-tokens 128 --max-num-seqs 16 --record-steps \
     --json-output /tmp/nanovllm-uniform.json
 ```
 
@@ -84,8 +88,9 @@ python serving_bench.py --simulate --num-requests 32 --warmup-requests 0 \
 - `--shared-prefix-len` 不能超过最短输入。
 - 输入和输出长度之和要在 `--max-model-len` 内。
   加权模式逐对检查，独立均匀分布则检查两侧最大长度之和。
-- 每次压测都从空逻辑缓存开始，命令行按冷启动时可能出现的最长输入检查单步预算。
-  超过 `--max-num-batched-tokens` 时，请启用 `--chunked-prefill` 或 `--dynamic-chunked-prefill`。
+- 每步预算须至少等于 `--max-num-seqs`。关闭分块时还须至少等于 `--max-model-len`，
+  即使当前负载只有短输入。命令行和 `--dry-run` 按指定的上下文上限检查。
+  需要更小预算时，可启用 `--chunked-prefill` 或 `--dynamic-chunked-prefill`。
 - 压测要求完整输出目标长度。请求预热前，程序会按引擎的有效上下文上限和
   [KV 容量](scheduler.md#单条请求的-kv-容量) `C` 逐条检查预热与正式测量请求。
   若 `输入长度 + 输出长度 - 1 > C`，本轮压测报错。

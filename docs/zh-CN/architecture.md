@@ -10,7 +10,7 @@ Nano-vLLM-v1 在单台主机上运行一个引擎。引擎维护请求队列和�
 
 | 阶段 | 执行内容 | 源码 |
 |---|---|---|
-| 提交 | 对文本分词或接收 token ID，校验整批请求，为每条序列分配请求 ID。 | [LLMEngine](../../nanovllm/engine/llm_engine.py) |
+| 提交 | 对文本分词或接收 token ID，创建带请求 ID 的序列，调用 `Scheduler.add()` 校验并一次入队，再记录接收数。 | [LLMEngine](../../nanovllm/engine/llm_engine.py) |
 | 调度 | 先处理解码，再继续未完成的提示词，最后在 token、序列数和缓存限制内接纳新请求。 | [Scheduler](../../nanovllm/engine/scheduler.py) |
 | 预留 | 保留匹配的前缀块，包括本步已安排写满的块，并为剩余 token 分配可写块。 | [BlockManager](../../nanovllm/engine/block_manager.py) |
 | 执行 | 构建位置、注意力元数据和物理 KV 槽位。完成模型前向后，仅对本步已处理到当前输入末尾的序列采样。 | [ModelRunner](../../nanovllm/engine/model_runner.py) |
@@ -90,6 +90,10 @@ if __name__ == "__main__":
 | `gpu_memory_utilization` | `0.9` | 引擎根据显存总量的这一比例和预热测得的消耗计算 KV 预算。 |
 | `enforce_eager` | `False` | 设为 `True` 时关闭 CUDA Graph，部分算子仍使用 `torch.compile`。 |
 | `enable_metrics` | `False` | 保存已完成请求的时间明细，直到调用方取走。 |
+
+引擎在启动工作进程前先确定有效上下文上限，校验[调度预算](scheduler.md#配置与入队检查)。
+预热输入长度取每步预算和有效上下文上限的较小值。关闭分块且未指定预算时，
+较长的上下文会增加预热工作量，可能改变可用于 KV 缓存的显存。
 
 只需启动一个 Python 进程。引擎会创建其余 rank，通过 `tcp://localhost:2333`
 初始化 NCCL。启动前请确认该端口空闲。张量并行度不能超过可见 GPU 数，

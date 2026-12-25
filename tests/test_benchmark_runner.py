@@ -90,7 +90,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
 
     def test_cold_after_identical_warmup_and_on_reuse_without_warmup(self):
         args = parse_args(["--simulate", "--warmup-requests", "1", "--num-requests", "1",
-                           "--chunked-prefill", "--max-num-batched-tokens", "128"])
+                           "--chunked-prefill", "--max-num-batched-tokens", "128", "--max-num-seqs", "1"])
         identical = [Request([4] * 513, 1, 0.0, "513:1")]
         with runner.engine_session(args) as (engine, clock, wait), \
                 patch.object(runner, "build_workload", return_value=identical) as builder:
@@ -113,7 +113,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
     def test_switch_policies_and_replay_identical_mixed_inputs(self):
         args = parse_args(["--simulate", "--warmup-requests", "3", "--num-requests", "6",
                            "--length-mix", "3:1:1", "257:4:2", "--max-num-batched-tokens", "128",
-                           "--chunked-prefill", "--request-rate", "1000", "--record-steps"])
+                           "--chunked-prefill", "--max-num-seqs", "8", "--request-rate", "1000", "--record-steps"])
         expected = build_workload(args)
         with runner.engine_session(args) as (engine, clock, wait):
             trials = []

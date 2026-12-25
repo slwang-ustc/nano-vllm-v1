@@ -65,7 +65,8 @@ def _run(folder, cases, options, vocab_size, out):
     load_model(runner.model, str(folder))
     torch.set_default_dtype(torch.float32)
     engine = LLM.simulated(clock=lambda: 0., advance=lambda _: None, max_num_seqs=32,
-                           num_kvcache_blocks=64, max_num_batched_tokens=2048, max_model_len=4096)
+                           num_kvcache_blocks=64, max_num_batched_tokens=2048, max_model_len=4096,
+                           chunked_prefill=True)
     engine.model_runner = runner
     (folder / "nano").mkdir()
 

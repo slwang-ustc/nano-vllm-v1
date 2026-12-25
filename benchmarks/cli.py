@@ -13,7 +13,7 @@ from .workload import add_length_args, validate_lengths
 # Scalar defaults are installed after resolving CLI vs file vs list options.
 AXES = {
     "request_rate": (float, 8.0),
-    "max_num_batched_tokens": (int, 2048),
+    "max_num_batched_tokens": (int, None),
     "max_num_seqs": (int, 2048),
     "random_input_len": (int, None),
     "random_output_len": (int, None),
@@ -38,7 +38,9 @@ def _parser(offline):
     parser.add_argument("--seed", type=int, default=100)
     add_length_args(parser)
     parser.add_argument("--max-model-len", type=int, default=40960)
-    parser.add_argument("--max-num-batched-tokens", type=int)
+    parser.add_argument("--max-num-batched-tokens", type=int,
+                        help="Must cover max-num-seqs and, without chunking, max-model-len. "
+                             "An omitted budget grows to meet these limits.")
     parser.add_argument("--max-num-seqs", type=int)
     parser.add_argument("--num-kvcache-blocks", type=int, help="Simulated KV capacity in blocks (default 4096).")
     parser.add_argument("--tensor-parallel-size", type=int)
@@ -137,8 +139,19 @@ def _validate(a):
             a.gpu_memory_utilization = 0.9
         if not 0 < a.gpu_memory_utilization <= 1:
             raise ValueError("--gpu-memory-utilization must be in (0, 1]")
-    if min(a.num_requests, a.max_num_seqs, a.max_num_batched_tokens, a.max_model_len) < 1:
-        raise ValueError("Request counts and scheduling limits must be positive")
+    # Resolve each matrix point independently. Dry runs have no engine or model metadata.
+    a.chunked_prefill = a.chunked_prefill or a.dynamic_chunked_prefill or bool(a.ablation)
+    if a.max_num_batched_tokens is None:
+        a.max_num_batched_tokens = max(16384 if a.offline else 2048, a.max_num_seqs,
+                                       0 if a.chunked_prefill else a.max_model_len)
+    if min(a.num_requests, a.max_num_seqs, a.max_num_batched_tokens) < 1 or a.max_model_len < 2:
+        raise ValueError("Request counts and budgets must be positive and --max-model-len >= 2")
+    if a.max_num_batched_tokens < a.max_num_seqs:
+        raise ValueError(f"--max-num-batched-tokens ({a.max_num_batched_tokens}) must be >= "
+                         f"--max-num-seqs ({a.max_num_seqs})")
+    if not a.chunked_prefill and a.max_num_batched_tokens < a.max_model_len:
+        raise ValueError(f"--max-num-batched-tokens ({a.max_num_batched_tokens}) must be >= "
+                         f"--max-model-len ({a.max_model_len}) without --chunked-prefill")
     if not 1 <= a.tensor_parallel_size <= 8:
         raise ValueError("--tensor-parallel-size must be in [1,8]")
     if a.request_rate < 0 or not math.isfinite(a.request_rate):
@@ -148,7 +161,6 @@ def _validate(a):
     for value in (a.slo_ttft_ms, a.slo_tpot_ms, a.slo_e2e_ms, a.gpu_monitor_interval):
         if value is not None and (not math.isfinite(value) or value < 0):
             raise ValueError("SLO limits and GPU sampling interval must be finite and nonnegative")
-    a.chunked_prefill = a.chunked_prefill or a.dynamic_chunked_prefill or bool(a.ablation)
     if a.offline and not a.length_mix:
         for side in ("input", "output"):
             keys = (f"{side}_len_distribution", f"random_{side}_len", f"min_{side}_len", f"max_{side}_len")
@@ -198,9 +210,7 @@ def parse_args(argv=None, *, offline=False):
             if values is not None and scalar is not None:
                 raise ValueError(f"Choose either {name} or {name}_list")
             if scalar is None:
-                scalar = default
-                if offline:
-                    scalar = {"max_num_seqs": 512, "max_num_batched_tokens": 16384}.get(name, default)
+                scalar = 512 if offline and name == "max_num_seqs" else default
             if name == "request_rate":
                 scalar = 0.0 if scalar == math.inf else scalar
                 if values is not None:

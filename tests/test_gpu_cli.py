@@ -87,6 +87,18 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(settings("large", self.model, [0], None)["max_model_len"], 8192)
         self.assertEqual(settings("graph", self.model, [0], None)["max_num_seqs"], 32)
 
+    def test_all_model_stages_start_with_valid_scheduling_limits(self):
+        from nanovllm.config import Config
+
+        for stage in STAGES:
+            if stage == "probe":
+                continue
+            with self.subTest(stage=stage):
+                options = settings(stage, self.model, [0, 1] if stage == "tp" else [0], None)
+                cfg = Config(None, num_kvcache_blocks=64, **options)
+                self.assertEqual(cfg.max_num_batched_tokens, 16384 if stage == "large" else 2048)
+                self.assertEqual(cfg.chunked_prefill, stage != "large")
+
     def test_failed_candidate_reuses_only_verified_reference(self):
         def fail_candidate(path, selected, timeout):
             task = self.publish(path, selected, timeout)

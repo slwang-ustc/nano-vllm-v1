@@ -167,8 +167,14 @@ if __name__ == "__main__":
         llm.exit()
 ```
 
-Each result includes `text`, `token_ids` and `finish_reason`. The engine checks
-that the prompt fits in the KV cache and allocates space for output as needed.
+The step budget `max_num_batched_tokens` must cover `max_num_seqs` and, with
+chunking off, the effective `max_model_len`. If omitted, the engine
+[sets it automatically](docs/en/scheduler.md#configuration-and-submission-checks).
+Each prompt must be shorter than the context limit and fit in the KV cache.
+The engine validates the entire batch before enqueueing any requests.
+
+Each result includes `text`, `token_ids` and `finish_reason`. The engine
+allocates space for output as needed.
 If [KV capacity](docs/en/scheduler.md#kv-capacity-per-request) cuts generation
 short, `finish_reason` is `kv_capacity` and the result keeps the last sampled token.
 See [example.py](example.py) for chat templates.
@@ -190,7 +196,7 @@ batch completion time and token throughput.
 
 ```bash
 python bench.py --simulate --num-requests 20 --seed 33 --warmup-requests 0 \
-    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --max-num-seqs 16 --chunked-prefill
 ```
 
 **GPU inference**
@@ -198,7 +204,7 @@ python bench.py --simulate --num-requests 20 --seed 33 --warmup-requests 0 \
 ```bash
 python bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --enforce-eager \
     --num-requests 20 --seed 33 --warmup-requests 10 \
-    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --max-num-seqs 16 --chunked-prefill
 ```
 
 ### Online benchmark
@@ -211,7 +217,7 @@ for an average of eight requests per second or `0` for a burst.
 
 ```bash
 python serving_bench.py --simulate --num-requests 20 --seed 33 --warmup-requests 0 \
-    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --max-num-seqs 16 --chunked-prefill \
     --request-rate 8 --record-steps --json-output /tmp/nanovllm-serving.json
 ```
 
@@ -220,7 +226,7 @@ python serving_bench.py --simulate --num-requests 20 --seed 33 --warmup-requests
 ```bash
 python serving_bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --enforce-eager \
     --num-requests 20 --seed 33 --warmup-requests 10 \
-    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --max-num-seqs 16 --chunked-prefill \
     --request-rate 8 --record-steps --json-output /tmp/nanovllm-serving-gpu.json
 ```
 

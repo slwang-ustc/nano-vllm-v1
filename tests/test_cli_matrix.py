@@ -17,6 +17,7 @@ class MatrixCLITests(unittest.TestCase):
     def test_legacy_single_and_offline_defaults(self):
         args = parse_args("--simulate --random-input-len 64 --random-output-len 2 --request-rate inf".split())
         self.assertFalse(args.matrix)
+        self.assertEqual(args.max_num_batched_tokens, 40960)
         self.assertEqual((args.random_input_len, args.random_output_len, args.request_rate), (64, 2, 0))
         offline = parse_args(["--simulate"], offline=True)
         self.assertFalse(offline.matrix)
@@ -26,6 +27,31 @@ class MatrixCLITests(unittest.TestCase):
             self.assertEqual(getattr(offline, f"{side}_len_distribution"), "uniform")
             self.assertEqual(getattr(offline, f"min_{side}_len"), 100)
             self.assertEqual(getattr(offline, f"max_{side}_len"), 1024)
+
+    def test_automatic_token_budget_is_resolved_per_point(self):
+        for flags, expected in [("", 40960), ("--chunked-prefill", 2048), ("--dynamic-chunked-prefill", 2048),
+                                ("--adaptive-batching", 40960), ("--ablation scheduling", 2048)]:
+            with self.subTest(flags=flags):
+                args = parse_args(f"--dry-run --max-num-seqs-list 8 42000 {flags}".split())
+                configs = [r["config"] for r in make_plan(args)["runs"]]
+                self.assertEqual({(c["max_num_seqs"], c["max_num_batched_tokens"]) for c in configs},
+                                 {(8, expected), (42000, 42000)})
+
+    def test_explicit_budget_in_file_and_cli_is_never_raised(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "budget.json"
+            path.write_text(json.dumps(dict(simulate=True, max_model_len=512, max_num_seqs=32,
+                                            max_num_batched_tokens_list=[512, 511])))
+            flags = ["--config", str(path)]
+            for extra, field in [([], "--max-model-len"),
+                                 (["--chunked-prefill", "--max-num-seqs-list", "1", "512"], "--max-num-seqs"),
+                                 (["--chunked-prefill", "--max-num-batched-tokens", "31"], "--max-num-seqs")]:
+                with self.subTest(extra=extra), redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit):
+                    parse_args(flags + extra)
+                self.assertIn(field, err.getvalue().split("error:")[-1])
+            self.assertEqual(parse_args(flags + ["--max-num-batched-tokens", "512"]).max_num_batched_tokens, 512)
+            plans = make_plan(parse_args(flags + ["--chunked-prefill"]))
+            self.assertEqual([r["config"]["max_num_batched_tokens"] for r in plans["runs"]], [512, 511])
 
     def test_axis_normalization_and_cartesian_product(self):
         args = parse_args("--simulate --request-rate-list inf 8 0 8.0 --max-num-seqs-list 4 4 8 "
@@ -85,7 +111,7 @@ class MatrixCLITests(unittest.TestCase):
 
     def test_paired_seeds_and_policy_rotation(self):
         args = parse_args("--simulate --ablation scheduling --repeat 4 --seed 27 --length-mix 8:1:3 513:8:1 "
-                          "--max-num-batched-tokens-list 64 128".split())
+                          "--max-num-seqs 16 --max-num-batched-tokens-list 64 128".split())
         plan = make_plan(args)
         self.assertEqual(plan["total_runs"], 32)
         self.assertEqual(len({r["run_id"] for r in plan["runs"]}), 32)

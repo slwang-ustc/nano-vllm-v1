@@ -19,8 +19,14 @@ requires NumPy and xxhash. Use `--help` on either script for the [CLI options](.
 | Default workload | 256 requests with independent uniform input and output lengths of 100–1024 tokens | 256 requests with 128 input and 128 output tokens each |
 | Arrivals | Submit the entire batch together | Poisson arrivals at 8 requests/s by default |
 | Warmup requests / seed | 1 / 0 | 50 / 100 |
-| Token budget / maximum running sequences | 16384 / 512 | 2048 / 2048 |
+| Token budget / maximum running sequences | 16384 / 512 | 40960 / 2048 |
 | Requested context limit | 4096 | 40960 |
+
+The table uses the default policy with chunking off. If you omit
+`--max-num-batched-tokens`, the CLI starts at 16384 offline or 2048 online and
+raises each point's budget to meet the [limits](scheduler.md#configuration-and-submission-checks).
+With the default online context of 40960, enabling chunking brings the
+default budget down to 2048.
 
 **CPU simulation** runs the real scheduler and KV block manager with synthetic
 outputs. Its virtual clock advances by 1 ms per step plus 0.01 ms per scheduled
@@ -62,7 +68,7 @@ lengths. Each entry has the form `input_tokens:output_tokens:weight`.
 ```bash
 python bench.py --simulate --num-requests 20 --seed 33 \
     --length-mix 32:8:60 257:16:30 513:32:10 \
-    --chunked-prefill --max-num-batched-tokens 128 \
+    --chunked-prefill --max-num-batched-tokens 128 --max-num-seqs 16 \
     --json-output /tmp/nanovllm-offline.json
 ```
 
@@ -80,7 +86,7 @@ are inclusive. You can configure just one side and keep the other side's default
 python serving_bench.py --simulate --num-requests 32 --warmup-requests 0 \
     --input-len-distribution uniform --min-input-len 64 --max-input-len 1024 \
     --output-len-distribution uniform --min-output-len 1 --max-output-len 32 \
-    --chunked-prefill --max-num-batched-tokens 128 --record-steps \
+    --chunked-prefill --max-num-batched-tokens 128 --max-num-seqs 16 --record-steps \
     --json-output /tmp/nanovllm-uniform.json
 ```
 
@@ -94,9 +100,10 @@ changes. The runner checks every input and output length before reporting.
 - Keep `--shared-prefix-len` within the shortest possible prompt.
 - Fit input plus output within `--max-model-len`. The CLI checks each weighted
   pair separately and the sum of the two maxima for independent ranges.
-- Benchmark trials start with an empty logical cache, so the CLI checks the
-  longest possible cold prompt against `--max-num-batched-tokens`. Enable
-  `--chunked-prefill` or `--dynamic-chunked-prefill` for longer prompts.
+- The step budget must cover `--max-num-seqs`. Without chunking, it must
+  also cover `--max-model-len`, even for short prompts. The CLI checks the
+  requested context limit, including during `--dry-run`. For a smaller budget,
+  enable `--chunked-prefill` or `--dynamic-chunked-prefill`.
 - Benchmarks require the full target output. Before request warmup, the runner
   checks each warmup and measured request against the engine's effective
   context limit and [KV capacity](scheduler.md#kv-capacity-per-request) `C`.

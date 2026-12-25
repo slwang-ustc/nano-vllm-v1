@@ -7,7 +7,7 @@ from time import perf_counter
 from nanovllm.config import Config
 from nanovllm.engine.ipc import BatchPreparationError
 from nanovllm.engine.metrics import EngineMetrics
-from nanovllm.engine.scheduler import PromptBudgetError, Scheduler
+from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.workers import WorkerGroup
 from nanovllm.sampling_params import SamplingParams
@@ -138,9 +138,6 @@ class LLMEngine:
             started = self._clock()
             try:
                 seqs = self.scheduler.schedule()
-            except PromptBudgetError as error:
-                self._metrics.cancel(error.request_id)
-                raise
             except BaseException as error:
                 self._fail(error)
                 raise
@@ -222,16 +219,18 @@ class LLMEngine:
             sampling_params = [sampling_params] * len(prompts)
         if len(prompts) != len(sampling_params):
             raise ValueError("Expected one SamplingParams per prompt")
+        if not prompts:
+            return []
         seqs = [self._sequence(prompt, sp) for prompt, sp in zip(prompts, sampling_params)]
         if use_tqdm:
             from tqdm.auto import tqdm
             pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True)
-        submitted = set()
+        submitted = False
         try:
             arrived = self._clock()
-            self.scheduler.add_batch(seqs)
+            self.scheduler.add(seqs)
+            submitted = True
             for seq in seqs:
-                submitted.add(seq.seq_id)
                 self._metrics.add(seq, arrived, len(self.scheduler.waiting))
             del seqs
             outputs = {}
@@ -247,13 +246,6 @@ class LLMEngine:
                     outputs[seq_id] = token_ids, reason
                     if use_tqdm:
                         pbar.update(1)
-        except PromptBudgetError:
-            # No running requests at a late rejection. Discard only unstarted
-            # prompts owned by this generate() call, preserving other submitters.
-            if submitted:
-                for request_id in self.scheduler.cancel_waiting(submitted):
-                    self._metrics.cancel(request_id)
-            raise
         finally:
             if submitted and not self.is_finished():
                 self._recovering = True

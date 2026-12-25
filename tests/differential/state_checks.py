@@ -7,7 +7,7 @@ from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.sampling_params import SamplingParams
 
-from .scheduler import expected_completion
+from .scheduler import check_legacy_limits, expected_completion
 
 
 def _workload(rng: Random, *, unbounded: bool):
@@ -37,7 +37,12 @@ def _workload(rng: Random, *, unbounded: bool):
         shared = rng.randint(0, length // size) * size if rng.getrandbits(1) else length
         prompt = prefix[:shared] + [rng.randint(1, 4) for _ in range(length - shared)]
         arrivals[rng.randint(0, 5)].append((prompt, outputs))
-    return Scheduler(config), arrivals
+    # Draw the original arrivals first so that the workload stays reproducible.
+    rejected = check_legacy_limits(config)
+    if not (config.chunked_prefill or config.dynamic_chunked_prefill):
+        config.max_num_batched_tokens = max(config.max_num_batched_tokens, config.max_model_len)
+    config.max_num_seqs = min(config.max_num_seqs, config.max_num_batched_tokens)
+    return Scheduler(config), arrivals, rejected
 
 
 def _check_ownership(scheduler: Scheduler):
@@ -70,6 +75,7 @@ def _check_batch(scheduler: Scheduler, batch: list[Sequence], memory: dict[int, 
     for seq in batch:
         cached, end = seq.num_cached_tokens, seq.num_context_tokens
         assert 0 <= cached < end <= len(seq), "invalid token range"
+        assert scheduler.enable_chunked or end == len(seq), "partial history with chunking disabled"
         assert end <= len(bm.blocks) * size, "forward exceeds KV capacity"
         assert seq.finish_reason is None, "scheduled a finished request"
         assert len(seq.block_table) == (end + size - 1) // size, "incorrect block table length"
@@ -97,7 +103,7 @@ def _check_batch(scheduler: Scheduler, batch: list[Sequence], memory: dict[int, 
 
 def _exercise(seed: int, *, unbounded: bool) -> dict[str, int]:
     rng = Random(seed)
-    scheduler, arrivals = _workload(rng, unbounded=unbounded)
+    scheduler, arrivals, rejected = _workload(rng, unbounded=unbounded)
     bm = scheduler.block_manager
     capacity = len(bm.blocks) * bm.block_size
     requests = {}
@@ -145,7 +151,8 @@ def _exercise(seed: int, *, unbounded: bool) -> dict[str, int]:
     assert scheduler.preemptions == sum(q.preemptions for q in requests), "incorrect preemption count"
     assert stats["cached_tokens"] == sum(q.cached_prompt_tokens for q in requests), "incorrect reuse count"
     assert stats["intra_batch_tokens"] == sum(q.intra_batch_tokens for q in requests), "incorrect sharing count"
-    return dict(requests=len(requests), steps=steps, checks=checks, preemptions=scheduler.preemptions,
+    return dict(rejected_config=int(rejected), requests=len(requests), steps=steps, checks=checks,
+                preemptions=scheduler.preemptions,
                 shared=stats["intra_batch_tokens"], work=work,
                 kv_capacity=sum(q.finish_reason == "kv_capacity" for q in requests),
                 max_model_len=sum(q.finish_reason == "max_model_len" for q in requests))

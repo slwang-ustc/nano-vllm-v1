@@ -85,7 +85,7 @@ class SimulationTests(unittest.TestCase):
         with TemporaryDirectory() as folder, redirect_stdout(StringIO()):
             path = Path(folder) / "offline.json"
             offline.main(["--simulate", "--num-requests", "4", "--dynamic-chunked-prefill",
-                          "--max-num-batched-tokens", "100", "--adaptive-batching",
+                          "--max-num-batched-tokens", "100", "--max-num-seqs", "8", "--adaptive-batching",
                           "--json-output", str(path)])
             report = json.loads(path.read_text())
         self.assertEqual(report["mode"], "simulation")
@@ -122,7 +122,8 @@ class SimulationTests(unittest.TestCase):
     def test_poisson_workload_is_reproducible_across_policies(self):
         base = ["--simulate", "--seed", "11", "--request-rate", "1000", "--num-requests", "5",
                 "--warmup-requests", "0", "--chunked-prefill", "--random-input-len", "300",
-                "--random-output-len", "3", "--max-num-batched-tokens", "128", "--num-kvcache-blocks", "32"]
+                "--random-output-len", "3", "--max-num-seqs", "8", "--max-num-batched-tokens", "128",
+                "--num-kvcache-blocks", "32"]
         arrivals = []
         for adaptive in ([], ["--adaptive-batching"]):
             for dynamic in ([], ["--dynamic-chunked-prefill"]):

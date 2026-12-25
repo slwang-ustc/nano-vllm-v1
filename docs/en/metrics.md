@@ -18,7 +18,7 @@ from nanovllm import LLM, SamplingParams
 clock = SimulationClock()
 llm = LLM.simulated(
     clock=clock, advance=clock.advance, enable_metrics=True,
-    chunked_prefill=True, max_num_batched_tokens=128,
+    chunked_prefill=True, max_num_batched_tokens=128, max_num_seqs=1,
 )
 try:
     request_id = llm.add_request([7] * 300, SamplingParams(max_tokens=3))
@@ -78,7 +78,7 @@ and end-to-end latency include both waits.
 
 | Fields | How to read them |
 |---|---|
-| `accepted_requests`, `completed_requests`, `cancelled_requests` | Requests enqueued, completed, or cancelled after enqueueing. Rejection before enqueueing does not affect these counts. |
+| `accepted_requests`, `completed_requests`, `cancelled_requests` | Requests enqueued, completed, or still pending at shutdown. Failed batch validation leaves all three counts unchanged. |
 | `kv_capacity_requests`, `kv_capacity_rate` | Completed requests with `finish_reason="kv_capacity"` and their share of `completed_requests`. The rate is zero before the first completion. |
 | `requests_per_s`, `output_tokens_per_s`, `total_tokens_per_s` | Divide completed requests, generated tokens, or original input plus generated tokens by elapsed seconds. Inputs count on completion, outputs as generated. |
 | `scheduled_prefill_tokens`, `scheduled_decode_tokens` | Actual work scheduled. Cache reuse saves work and recomputation adds work. |

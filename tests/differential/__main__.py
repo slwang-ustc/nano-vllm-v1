@@ -48,7 +48,10 @@ def main(argv=None):
                 seeds = [*seeds, 7944]
             count = len(seeds)
             result = run_state_checks(seeds) if name == "state" else run_comparisons(name, seeds)
-        print(json.dumps(dict(suite=name, cases=count, results=result), sort_keys=True), flush=True)
+        # Config rejections are additional checks. Every case still produces a trace.
+        rejected = result.pop("rejected_config", 0)
+        print(json.dumps(dict(suite=name, cases=count, rejected_config=rejected, results=result),
+                         sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":

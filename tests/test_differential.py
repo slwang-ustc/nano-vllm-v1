@@ -56,19 +56,21 @@ class DifferentialTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "KV cache"):
                     scheduler.compare(None, "static", 552)
 
-    def test_budget_rejection_must_match_the_offending_request(self):
-        def reject(seq):
-            raise scheduler.PromptBudgetError(seq)
-
-        cfg, requests = scheduler.static(552)
-        cfg.max_num_batched_tokens = 255
-        requests.insert(0, scheduler.Request(0, 1, 1, 1))
-        with patch.object(scheduler, "_reference_trace", return_value=None), \
-                patch.dict(scheduler.CASES, static=lambda seed: (cfg, requests)):
-            self.assertEqual(scheduler.compare(None, "static", 552), "rejected_budget")
-            with patch.object(scheduler.Scheduler, "add", side_effect=reject):
-                with self.assertRaises(scheduler.PromptBudgetError):
-                    scheduler.compare(None, "static", 552)
+    def test_invalid_legacy_config_is_checked_then_replayed_on_both_sides(self):
+        cfg, requests = scheduler.replay(0)
+        with patch.object(scheduler, "trace", return_value=[]) as trace, \
+                patch.object(scheduler, "load_reference", return_value=None):
+            self.assertEqual(scheduler.run_comparisons("replay", [0]), {"rejected_config": 1, "exact": 1})
+        old, new = trace.call_args_list
+        self.assertEqual(old.args[1:], new.args[1:])
+        adjusted = new.args[1]
+        self.assertEqual(new.args[2], requests)
+        self.assertEqual(adjusted.max_model_len, max(r.length + r.outputs for r in requests))
+        self.assertEqual(adjusted.max_num_batched_tokens, adjusted.max_model_len)
+        self.assertLess(cfg.max_num_batched_tokens, adjusted.max_num_batched_tokens)
+        for error in (None, ValueError("KV cache")):
+            with patch.object(scheduler, "Scheduler", side_effect=error), self.assertRaises(AssertionError):
+                scheduler.check_legacy_limits(cfg)
 
     def test_boundary_fix_only_changes_one_row(self):
         def original():

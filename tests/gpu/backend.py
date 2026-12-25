@@ -182,7 +182,7 @@ def _bench(engine, settings, offline):
     args = parse_args([
         "--model", settings["model"], "--tensor-parallel-size", str(settings["tensor_parallel_size"]),
         "--max-model-len", "4096", "--max-num-batched-tokens", "2048", "--max-num-seqs", "32",
-        "--gpu-memory-utilization", str(settings["gpu_memory_utilization"]), "--enforce-eager",
+        "--gpu-memory-utilization", str(settings["gpu_memory_utilization"]), "--enforce-eager", "--chunked-prefill",
         "--num-requests", "32", "--random-input-len", "128", "--random-output-len", "32",
         "--warmup-requests", "2", "--seed", "100", *([] if offline else ["--request-rate", "0"]),
     ], offline=offline)

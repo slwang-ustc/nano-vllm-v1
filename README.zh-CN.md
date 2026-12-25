@@ -155,8 +155,12 @@ if __name__ == "__main__":
         llm.exit()
 ```
 
-每条结果包含 `text`、`token_ids` 和 `finish_reason`。引擎在入队前检查 KV 缓存能否容纳提示词，
-生成时按需分配空间。若请求因达到 [KV 容量上限](docs/zh-CN/scheduler.md#单条请求的-kv-容量)而截断，
+每步预算 `max_num_batched_tokens` 必须至少等于 `max_num_seqs`，关闭分块时还须至少等于有效
+`max_model_len`。省略预算时，引擎会按[调度规则](docs/zh-CN/scheduler.md#配置与入队检查)自动设置。
+每条提示词须短于有效上下文上限，且能放入 KV 缓存。整批校验通过后才会入队。
+
+每条结果包含 `text`、`token_ids` 和 `finish_reason`。生成时按需分配空间。
+若请求因达到 [KV 容量上限](docs/zh-CN/scheduler.md#单条请求的-kv-容量)而截断，
 `finish_reason` 为 `kv_capacity`，结果保留最后采样的 token。聊天模板用法见 [example.py](example.py)。
 
 ## 基准测试
@@ -175,7 +179,7 @@ if __name__ == "__main__":
 
 ```bash
 python bench.py --simulate --num-requests 20 --seed 33 --warmup-requests 0 \
-    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --max-num-seqs 16 --chunked-prefill
 ```
 
 **GPU 推理**
@@ -183,7 +187,7 @@ python bench.py --simulate --num-requests 20 --seed 33 --warmup-requests 0 \
 ```bash
 python bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --enforce-eager \
     --num-requests 20 --seed 33 --warmup-requests 10 \
-    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --max-num-seqs 16 --chunked-prefill
 ```
 
 ### 在线基准测试
@@ -195,7 +199,7 @@ python bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --enforce-ea
 
 ```bash
 python serving_bench.py --simulate --num-requests 20 --seed 33 --warmup-requests 0 \
-    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --max-num-seqs 16 --chunked-prefill \
     --request-rate 8 --record-steps --json-output /tmp/nanovllm-serving.json
 ```
 
@@ -204,7 +208,7 @@ python serving_bench.py --simulate --num-requests 20 --seed 33 --warmup-requests
 ```bash
 python serving_bench.py --model /path/to/Qwen3-14B --tensor-parallel-size 1 --enforce-eager \
     --num-requests 20 --seed 33 --warmup-requests 10 \
-    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --chunked-prefill \
+    --length-mix 32:8:60 257:16:30 513:32:10 --max-num-batched-tokens 128 --max-num-seqs 16 --chunked-prefill \
     --request-rate 8 --record-steps --json-output /tmp/nanovllm-serving-gpu.json
 ```
 

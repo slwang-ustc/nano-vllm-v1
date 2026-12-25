@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from benchmarks.workload import make_prompts
 from nanovllm import LLM
-from tests.gpu.cases import cases_for, check_case
+from tests.gpu.cases import Case, cases_for, check_case
 from tests.gpu.replay import Replay, check_cpu
 
 
@@ -12,11 +12,29 @@ class GPUCaseTests(unittest.TestCase):
     def replay(self, group, name):
         case = next(c for c in cases_for(group) if c.name == name)
         engine = LLM.simulated(clock=lambda: 0., advance=lambda dt: None,
-                               max_num_batched_tokens=2048, max_num_seqs=32, max_model_len=4096)
+                               max_num_batched_tokens=2048, max_num_seqs=32, max_model_len=4096, chunked_prefill=True)
         self.addCleanup(engine.exit)
         replay = Replay(engine, case, capture=False, graph=False)
         metrics = replay.run()
         return case, replay.steps, metrics
+
+    def test_fixed_histories_must_fit_before_replacing_the_scheduler(self):
+        engine = LLM.simulated(clock=lambda: 0., advance=lambda dt: None)
+        self.addCleanup(engine.exit)
+        original = engine.scheduler
+        for case, reason in [
+            (Case("short-context", [[1] * 256], [[2, 3]], budget=257), "max_model_len"),
+            (Case("short-cache", [[1] * 256], [[2, 3]], logical_blocks=1), "KV cache"),
+        ]:
+            with self.subTest(case=case.name), self.assertRaisesRegex(ValueError, reason):
+                Replay(engine, case, capture=False, graph=False).run()
+            self.assertIs(engine.scheduler, original)
+            self.assertEqual(engine.get_metrics()["accepted_requests"], 0)
+        case = Case("exact-fit", [[1] * 256], [[2]], budget=257, logical_blocks=1)
+        result = Replay(engine, case, capture=False, graph=False).run()
+        self.assertEqual(result["output_tokens"], 1)
+        self.assertEqual(engine.scheduler.max_model_len, 257)
+        self.assertEqual(engine._scheduler_config.max_model_len, original.max_model_len)
 
     def test_all_suites_with_no_device_or_model_imports(self):
         names = set()

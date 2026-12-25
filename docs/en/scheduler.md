@@ -49,7 +49,8 @@ These are the [Python engine defaults](../../nanovllm/config.py). The
 | Option | Default | Controls |
 |---|---|---|
 | `max_num_seqs` | `512` | Hard limit on running sequences |
-| `max_num_batched_tokens` | `16384` | Hard token limit across prefill and decode per step |
+| `max_model_len` | `40960` | Combined input and output length, capped by the checkpoint's maximum position count |
+| `max_num_batched_tokens` | Automatic | Hard token limit across prefill and decode per step |
 | `chunked_prefill` | `False` | Allow a new prompt to span steps |
 | `adaptive_batching` | `False` | Adjust the admission limit |
 | `dynamic_chunked_prefill` | `False` | Adjust the prefill budget and enable chunking |
@@ -58,6 +59,31 @@ The `static` policy in the [scheduling sweep](experiments.md) and the V1 side
 of the [engine comparison](engine-comparison.md) sets `chunked_prefill=True`
 and leaves both adaptive batching and dynamic chunked prefill off. To reproduce
 this policy with the Python defaults above, pass `chunked_prefill=True`.
+
+### Configuration and submission checks
+
+Let `T = max_num_batched_tokens`, `S = max_num_seqs` and `L = max_model_len`.
+The engine caps `L` at the checkpoint's position limit before checking the
+budget. CPU simulation uses the configured `L` directly.
+
+| When | Chunking disabled | Chunking enabled, including dynamic chunking |
+|---|---|---|
+| Create a scheduler | `T >= S` and `T >= L` | `T >= S` |
+| Submit each prompt | `0 < P < L` and `P <= C` | `0 < P < L` and `P <= C` |
+
+`P` is the prompt length and `C` counts all KV slots. When the budget is omitted,
+the Python engine starts at 16384 and raises it as needed. For example, with
+`S=512` and `L=40960`, the budget is 40960 without chunking and 16384 with
+chunking. An explicit budget below either required limit raises `ValueError`.
+Adaptive batching leaves these checks in place. An idle `reset_scheduler()`
+uses the existing budget. If the new policy fails validation, the engine
+keeps its previous scheduler, cache and metrics.
+
+`add_request()` calls `Scheduler.add(seq)`. The batch path in `generate()` calls
+`Scheduler.add(seqs)` once with a list. It validates every prompt before
+enqueueing any of them in order. An empty list leaves the queue unchanged.
+If any prompt fails, the entire submission leaves earlier requests and
+acceptance counters intact. Enqueueing requires no prediction of cache hits.
 
 ### Adaptive batching
 
@@ -106,19 +132,15 @@ in this order.
    the whole pool available. The request keeps that token and releases its
    block references. Other requests continue.
 
-## Admission failures and preemption
+## Waiting and preemption
 
-With chunking off, only the **uncached suffix** must fit in one step.
-For example, a 257-token prompt fits a 256-token budget if it can reuse the
-first block of 256 tokens. A preceding decode can finish that block in the
-same step. Preflight considers both existing blocks and potential producers
-before enqueueing the batch. Admission checks actual matches again. If an
-expected prefix was evicted or never produced and no running request can
-supply it, the engine cancels that request and raises `PromptBudgetError`
-with its ID. Other queued requests can proceed on the next `step()`.
-When this error interrupts `generate()`, the call also cancels its own remaining
-queued prompts. A [retryable batch preparation failure](architecture.md#recovering-from-a-failed-step)
-preserves pending work for the next `step()`.
+Admission checks actual prefix matches. Without chunking, the **entire uncached
+suffix** of the first waiting request must fit the remaining budget. Suppose
+`T=L=258` and two decodes leave 256 tokens. A 257-token prompt with 256 cached
+tokens needs just one more token. A cold prompt of the same length waits,
+and shorter requests behind it also wait. With chunking enabled, the cold
+prompt can process 256 tokens now and one in the next step. This example
+assumes enough KV space and sequence slots.
 
 Temporary contention for free blocks does not trigger `kv_capacity`.
 The scheduler sizes each chunk from the token budget. If free blocks cannot
@@ -127,11 +149,10 @@ may preempt unscheduled work from the tail, starting with partial prefills.
 It can even preempt itself. Preemption releases blocks, moves the request
 to the front of the queue and prevents new admissions in that step.
 
-Replays reuse surviving prefixes. Without chunking, a replay waits for
-enough budget or for a running decode to complete a prefix. Only when the
-replay would otherwise stall an idle engine can it split a history longer
-than the full step budget. The [scheduler compatibility tests](../../tests/test_original_scheduler.py)
-use commit `357860a` of Nano-vLLM-v1 as their reference.
+Replays reuse surviving prefixes. Without chunking, every unfinished history
+is shorter than `L`, and `L <= T`. Even after eviction, the whole history fits
+in a step with a full budget. See the [scheduler compatibility tests](../../tests/test_original_scheduler.py)
+and [batch preparation retries](architecture.md#recovering-from-a-failed-step).
 
 Use `--record-steps` in the serving benchmark to compare `batch_limit`,
 `prefill_budget`, `prefill_tokens` and `decode_tokens`. See the

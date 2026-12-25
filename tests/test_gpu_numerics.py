@@ -32,7 +32,7 @@ class NumericsTests(unittest.TestCase):
                     self.assertFalse(single.chunked)
                     self.assertIsNone(single.logical_blocks)
                     self.assertEqual(single.max_seqs, 1)
-                    self.assertGreaterEqual(single.budget, len(single.prompts[0]))
+                    self.assertEqual(single.budget, len(single.prompts[0]) + len(single.outputs[0]))
             cpu = offline_check(group, isolated=True)
             self.assertEqual(cpu["steps"], cpu["positions"])
             for stats in cpu["cases"].values():

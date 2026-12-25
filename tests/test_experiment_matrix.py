@@ -24,9 +24,10 @@ class ExperimentTests(unittest.TestCase):
         stack.enter_context(patch("benchmarks.gpu_monitor.subprocess.check_output", side_effect=AssertionError))
         stack.enter_context(patch.object(sweep, "_execute_real", side_effect=AssertionError))
         self.path = Path(stack.enter_context(TemporaryDirectory())) / "experiment"
-        self.flags = ["--simulate", "--output-dir", str(self.path), "--ablation", "scheduling",
-                      "--length-mix", "8:1:2", "257:3:1", "--num-requests", "6", "--warmup-requests", "2",
-                      "--max-num-batched-tokens", "128"]
+        self.base_flags = ["--simulate", "--output-dir", str(self.path), "--ablation", "scheduling",
+                           "--length-mix", "8:1:2", "257:3:1", "--num-requests", "6", "--warmup-requests", "2",
+                           "--max-num-batched-tokens", "128"]
+        self.flags = self.base_flags + ["--max-num-seqs", "16"]
 
     def read(self, file):
         return json.loads((self.path / file).read_text())
@@ -36,7 +37,7 @@ class ExperimentTests(unittest.TestCase):
             return list(csv.DictReader(source))
 
     def test_full_grid_uses_only_one_engine_per_hard_configuration(self):
-        flags = self.flags + ["--request-rate-list", "0", "10", "--max-num-seqs-list", "4", "8", "--repeat", "2"]
+        flags = self.base_flags + ["--request-rate-list", "0", "10", "--max-num-seqs-list", "4", "8", "--repeat", "2"]
         with patch.object(sweep, "engine_session", wraps=sweep.engine_session) as start:
             serving_bench.main(flags)
             self.assertEqual(start.call_count, 2)

@@ -61,6 +61,13 @@ python -B -m unittest tests.test_engine_compare tests.test_compare_worker tests.
 [两层 Qwen3 测试](../../tests/test_qwen3_cpu.py)另用合成权重和 CPU 注意力实现，
 将分页执行的 logits 与逐条完整重算进行对照。真实内核和硬件性能仍需按[硬件验证清单](architecture.md)检查。
 
+历史参数可能不满足[当前预算约束](scheduler.md#配置与入队检查)。工具先验证原配置
+确实因对应约束被拒，再保留请求、到达顺序和随机抽样顺序进行回放。
+前三组对受影响的用例统一设置两端的上下文上限和每步预算，取原预算、并发上限和最长
+输入加输出长度三者的最大值。`state` 在非分块时补足上下文预算，`state` 和 `runner`
+将并发上限限制在预算内。顶层的 `rejected_config` 单独统计这些检查，
+`state` 按两轮分别计数。每个用例仍有一份回放结果。
+
 ## 定位差异
 
 ```bash
@@ -75,7 +82,7 @@ python -m tests.differential --suite runner --full
 前三组中，`exact` 表示轨迹完全相同，`exact_with_unsampled_steps` 表示其中含有不采样的分块步骤。
 若 `357860a` 触发已知断言，新版完整生成时记为 `recovered`，完成时至少有一条请求因
 [KV 容量而截断](scheduler.md#单条请求的-kv-容量)则记为 `truncated_capacity`。
-超预算拒绝记为 `rejected_budget`，提示词本身超过 KV 总容量而被拒绝记为 `rejected_capacity`。
+提示词本身超过 KV 总容量而被拒绝记为 `rejected_capacity`。
 若新版触发断言，或原本能完整生成的请求被截断或无法完成，测试失败。
 
 `static` 种子 552 只有一个 256 token 的块，提示词长度为 256，要求输出 8 个 token。

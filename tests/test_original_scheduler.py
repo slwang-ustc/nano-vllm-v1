@@ -14,7 +14,7 @@ from nanovllm.sampling_params import SamplingParams
 class OriginalSchedulerTests(unittest.TestCase):
     def setup_scheduler(self, budget, blocks, *, chunked=False, limit=64):
         self.scheduler = Scheduler(SimpleNamespace(
-            max_model_len=40960, max_num_seqs=limit, max_num_batched_tokens=budget,
+            max_model_len=40960 if chunked else budget, max_num_seqs=limit, max_num_batched_tokens=budget,
             kvcache_block_size=256, num_kvcache_blocks=blocks, eos=-1,
             chunked_prefill=chunked,
         ))
@@ -45,14 +45,14 @@ class OriginalSchedulerTests(unittest.TestCase):
     def test_reuse_after_completion_or_earlier_enqueue(self):
         for warm in (True, False):
             with self.subTest(warm=warm):
-                self.setup_scheduler(256, 2)
+                self.setup_scheduler(258, 2, limit=1)
                 self.add([5] * 256)
                 trace = [self.step()] if warm else []
                 self.add([5] * 256 + [6])
                 self.assertEqual(trace + self.remaining_trace(), [[(0, 0, 256)], [(1, 256, 1)]])
 
-    def test_decode_fills_block_in_time_for_oversized_prompt(self):
-        self.setup_scheduler(256, 2)
+    def test_decode_fills_block_in_time_for_waiting_prompt(self):
+        self.setup_scheduler(258, 2)
         self.add([1] * 255, 2)
         self.assertEqual(self.step(token=1), [(0, 0, 255)])
         self.add([1] * 256 + [2])
@@ -65,7 +65,7 @@ class OriginalSchedulerTests(unittest.TestCase):
         self.assertEqual(self.remaining_trace(), [[(0, 0, 513), (1, 512, 1), (2, 512, 1)]])
 
     def test_an_earlier_request_can_restore_a_missing_prefix_block(self):
-        self.setup_scheduler(257, 4, limit=2)
+        self.setup_scheduler(515, 4, limit=2)
         p = [1] * 256
         full = p + [2] * 256
         self.add(p)
@@ -79,23 +79,40 @@ class OriginalSchedulerTests(unittest.TestCase):
         self.step()  # Block zero has been evicted, but block one survives.
         self.add(p)
         self.add(full + [4, 5])
-        self.assertEqual(self.remaining_trace(), [[(4, 0, 256)], [(5, 512, 2)]])
+        self.assertEqual(self.remaining_trace(), [[(4, 0, 256), (5, 512, 2)]])
 
     def test_unchunked_replay_waits_for_the_full_budget_if_it_can_fit(self):
-        self.setup_scheduler(256, 3, limit=3)
+        # The three extra decodes leave 256 tokens and three blocks for the original workload.
+        self.setup_scheduler(259, 6, limit=6)
+        for token in (7, 8, 9):
+            self.add([token], 6)
         self.add([1] * 254, 5)
         self.add([2], 4)
         self.add([3] * 254, 3)
-        self.assertEqual(self.remaining_trace()[-2:], [[(0, 257, 1)], [(2, 0, 256)]])
+        trace = [self.step() for _ in range(4)]
+        self.assertEqual(trace[2][-1], (5, 254, 1))
+        self.assertEqual(list(self.scheduler.waiting), [self.requests[5]])
+        self.assertEqual(self.remaining_trace(), [
+            [(0, 4, 1), (1, 4, 1), (2, 4, 1), (3, 257, 1)],
+            [(0, 5, 1), (1, 5, 1), (2, 5, 1), (5, 0, 256)],
+        ])
 
-    def test_oversized_replay_can_still_get_a_prefix_from_another_decode(self):
-        self.setup_scheduler(256, 3, limit=3)
+    def test_deferred_replay_can_still_get_a_prefix_from_another_decode(self):
+        self.setup_scheduler(258, 5, limit=5)
+        for token in (7, 8):
+            self.add([token], 8)
         self.add([2] * 252, 6)
         self.add([1] * 250, 7)
         self.add([1] * 254, 4)
-        trace = [self.step(token=1) for _ in range(8)]
-        self.assertEqual(trace[-2:], [[(1, 254, 1)], [(1, 255, 1), (2, 256, 1)]])
-        self.assertEqual(sum(n for step in trace for _, _, n in step), 770)
+        trace = [self.step(token=1) for _ in range(6)]
+        self.assertEqual(trace[4][-1], (4, 255, 1))
+        self.assertEqual(list(self.scheduler.waiting), [self.requests[4]])
+        trace.extend(self.step(token=1) for _ in range(2))
+        self.assertEqual(trace[-2:], [
+            [(0, 6, 1), (1, 6, 1), (3, 254, 1)],
+            [(0, 7, 1), (1, 7, 1), (3, 255, 1), (4, 256, 1)],
+        ])
+        self.assertEqual(sum(n for step in trace for i, _, n in step if i >= 2), 770)
         self.assertTrue(self.scheduler.is_finished())
 
     def test_wait_for_the_planned_chunk_to_fit(self):

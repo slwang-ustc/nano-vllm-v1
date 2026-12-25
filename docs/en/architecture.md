@@ -12,7 +12,7 @@ allocating model weights.
 
 | Stage | What happens | Source |
 |---|---|---|
-| Submit | Tokenize text or accept token IDs, validate the batch and assign each sequence a request ID. | [LLMEngine](../../nanovllm/engine/llm_engine.py) |
+| Submit | Tokenize text or accept token IDs, create sequences with request IDs, then call `Scheduler.add()` to validate and enqueue the submission before counting it. | [LLMEngine](../../nanovllm/engine/llm_engine.py) |
 | Schedule | Prioritize decode, continue partial prompts and admit new requests within token, sequence and cache limits. | [Scheduler](../../nanovllm/engine/scheduler.py) |
 | Reserve | Pin matching blocks, including those scheduled to become full in this step, and reserve writable blocks for the remaining tokens. | [BlockManager](../../nanovllm/engine/block_manager.py) |
 | Execute | Build positions, attention metadata and physical KV slots. Run the model, then sample only rows that have reached the end of their current input. | [ModelRunner](../../nanovllm/engine/model_runner.py) |
@@ -97,6 +97,12 @@ Use the [metrics API](metrics.md) for actual per-step work and first-token timin
 | `gpu_memory_utilization` | `0.9` | Fraction of total device memory used to calculate the KV budget after profiling. |
 | `enforce_eager` | `False` | Set to `True` to disable CUDA Graphs. Selected operators still use `torch.compile`. |
 | `enable_metrics` | `False` | Keep completed request timings until the caller drains them. |
+
+Before starting workers the engine resolves the context limit and checks the
+[scheduling budget](scheduler.md#configuration-and-submission-checks). Warmup
+uses the smaller of these two values as its input length. With chunking off
+and an automatic budget, a longer context can increase warmup work and change
+the memory available for KV.
 
 Start one Python process. The engine spawns the remaining ranks and initializes
 NCCL at `tcp://localhost:2333`. Keep that port free. Select a tensor-parallel

@@ -3,7 +3,6 @@ from copy import copy
 from unittest.mock import patch
 
 from nanovllm import LLM, SamplingParams
-from nanovllm.engine.scheduler import PromptBudgetError
 
 from .cases import Case, check_case
 from .logits import compare_logits, load_logits
@@ -65,8 +64,7 @@ class Replay:
         engine, case = self.engine, self.case
         if not engine.is_finished():
             raise RuntimeError("Previous workload is still active")
-        # Limit only the logical pool. The original per-rank KV tensors and graph
-        # buffers stay allocated. Never expose more blocks than the physical pool.
+        # Limit the logical scheduler only. Keep the profiled KV tensors and graph buffers.
         cfg = copy(engine._scheduler_config)
         if case.logical_blocks is not None:
             if case.logical_blocks > cfg.num_kvcache_blocks:
@@ -76,16 +74,18 @@ class Replay:
             raise ValueError("Case exceeds the profiled engine limits")
         cfg.max_num_seqs, cfg.max_num_batched_tokens = case.max_seqs, case.budget
         cfg.chunked_prefill = case.chunked
+        if not case.chunked:
+            cfg.max_model_len = min(cfg.max_model_len, case.budget)
+        capacity = cfg.num_kvcache_blocks * cfg.kvcache_block_size
+        for prompt, output in zip(case.prompts, case.outputs, strict=True):
+            total = len(prompt) + len(output)
+            if total > cfg.max_model_len:
+                raise ValueError(f"{case.name} needs {total} tokens but max_model_len is {cfg.max_model_len}")
+            if total - 1 > capacity:
+                raise ValueError(f"{case.name} needs {total - 1} KV slots but the KV cache holds {capacity}")
         original = engine._scheduler_config
         engine._init_scheduler(cfg, engine._clock)
         engine._scheduler_config = original
-        if case.name == "hot-257":
-            try:
-                engine.add_request(case.prompts[1], SamplingParams(max_tokens=1))
-            except PromptBudgetError:
-                pass
-            else:
-                raise AssertionError("Cold 257-token request accepted under a 256-token budget")
         completed = {}
         self.original_call = engine.model_runner.call
         with patch.object(engine.model_runner, "call", self.dispatch):

@@ -1,16 +1,9 @@
 from collections import deque
-from itertools import chain, islice
+from itertools import chain
 
-from nanovllm.config import Config
+from nanovllm.config import Config, validate_scheduler_limits
 from nanovllm.engine.block_manager import BlockManager
 from nanovllm.engine.sequence import Sequence, SequenceStatus
-
-
-class PromptBudgetError(ValueError):
-    def __init__(self, seq: Sequence):
-        self.request_id = seq.seq_id
-        super().__init__(f"Request {seq.seq_id} exceeds max_num_batched_tokens after prefix reuse. "
-                         "Enable chunked_prefill or raise the budget.")
 
 
 class Scheduler:
@@ -21,8 +14,8 @@ class Scheduler:
         self.max_model_len = config.max_model_len
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
-        if self.max_model_len < 2 or self.max_num_seqs < 1 or self.max_num_batched_tokens < 1:
-            raise ValueError("Invalid model length or batch limits")
+        validate_scheduler_limits(self.max_num_batched_tokens, self.max_num_seqs,
+                                  self.max_model_len, self.enable_chunked)
         self.eos = config.eos
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
@@ -60,50 +53,21 @@ class Scheduler:
             "request_hit_rate": self._hit_requests / self._requests if self._requests else 0.0,
         }
 
-    def add(self, seq: Sequence):
-        self.add_batch([seq])
-
-    def add_batch(self, seqs: list[Sequence]):
-        # A malformed prompt must not leave earlier requests in the queue.
-        for i, seq in enumerate(seqs):
-            self._validate(seq)
-            if not self.enable_chunked and len(seq) > self.max_num_batched_tokens:
-                earlier = chain(self.running, self.waiting, islice(seqs, i))
-                if not self._prefix_possible(seq, earlier):
-                    raise PromptBudgetError(seq)
-        self.waiting.extend(seqs)
-
-    def cancel_waiting(self, request_ids: set[int]) -> list[int]:
-        cancelled = [seq.seq_id for seq in self.waiting if seq.seq_id in request_ids]
-        self.waiting = deque(seq for seq in self.waiting if seq.seq_id not in request_ids)
-        return cancelled
-
-    def _prefix_possible(self, seq: Sequence, earlier) -> bool:
-        """Reject only impossible cold prompts here. Admission checks actual hits."""
-        size = self.block_manager.block_size
-        excess = len(seq) - self.max_num_batched_tokens
-        blocks = (excess + size - 1) // size
-        if blocks * size >= len(seq):  # The last prompt token still needs a forward pass.
-            return False
-        required = self.block_manager.missing_prefix_tokens(seq, blocks)
-        if not required:
-            return True
-        # A queued prompt or a decode may supply the last required block.
-        # An unknown generated suffix is never counted as a cache hit.
-        for other in earlier:
-            if other.num_prompt_tokens + other.max_tokens - 1 >= required:
-                known = min(len(other), required)
-                if other[:known] == seq[:known]:
-                    return True
-        return False
-
-    def _validate(self, seq: Sequence):
-        if len(seq) >= self.max_model_len:
-            raise ValueError("Prompt must leave room for an output token within max_model_len")
+    def add(self, seq: Sequence | list[Sequence]) -> None:
+        """Validate the entire submission before changing any sequence or queue."""
+        seqs = seq if isinstance(seq, list) else [seq]
         bm = self.block_manager
-        if len(seq) > bm.capacity:
-            raise ValueError(f"Prompt length {len(seq)} exceeds KV cache capacity of {bm.capacity} tokens")
-        seq.block_size = bm.block_size
+        capacity = bm.capacity
+        for request in seqs:
+            if not isinstance(request, Sequence):
+                raise TypeError("Expected a Sequence or a list of Sequence objects")
+            if len(request) >= self.max_model_len:
+                raise ValueError(f"Prompt length {len(request)} must be < max_model_len ({self.max_model_len})")
+            if len(request) > capacity:
+                raise ValueError(f"Prompt length {len(request)} exceeds KV cache capacity of {capacity} tokens")
+        for request in seqs:
+            request.block_size = bm.block_size
+        self.waiting.extend(seqs)
 
     def _update_batch_limit(self):
         if not self.adaptive_batching:
@@ -145,13 +109,10 @@ class Scheduler:
             _, idle_tokens, n = bm.get_token_layout(seq, prefix)
             if self.enable_chunked:
                 n = min(n, budget)
-            elif n > self.max_num_batched_tokens and not self.running:
-                # No remaining decode can supply a missing prefix. Recompute
-                # an already accepted history in chunks only to avoid deadlock.
-                if not seq.preemptions:
-                    raise PromptBudgetError(self.waiting.popleft())
-                n = budget
-            if n > budget or not bm.can_allocate(idle_tokens + n):
+            elif n > budget:
+                # A fresh step can fit any legal history, including a replay.
+                break
+            if not bm.can_allocate(idle_tokens + n):
                 break
             seq.num_new_tokens = n
             intra_batch_tokens = bm.allocate(seq, prefix, batch_prefixes)

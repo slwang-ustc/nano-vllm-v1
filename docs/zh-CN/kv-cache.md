@@ -15,7 +15,7 @@
 ```bash
 python serving_bench.py --simulate --num-requests 3 --request-rate 0 \
     --warmup-requests 0 --random-input-len 513 --shared-prefix-len 512 \
-    --random-output-len 8 --max-num-batched-tokens 2048 \
+    --random-output-len 8 --max-model-len 2048 --max-num-batched-tokens 2048 \
     --max-num-seqs-list 1 2 3
 ```
 
@@ -66,8 +66,8 @@ B 引用相同的前两块，另分配一个独立的尾块，块表为 `[0, 1, 
 1. **查询。** [块管理器](../../nanovllm/engine/block_manager.py)用每个完整块的
    token ID 和上一个块的哈希值计算本块的哈希，
    先查当前批次的临时索引，再查已提交块的全局索引。
-   实际准入时核对 token ID，首次未命中即停止匹配。入队前的[预算检查](scheduler.md#准入失败与抢占)
-   可以继续检查缺口之后的块，判断更早的请求需要提供多长的前缀。
+   [实际准入](scheduler.md#等待与抢占)时核对 token ID，首次未命中即停止匹配。
+   入队时只检查长度和总容量，前缀命中决定本步实际需要计算多少 token。
 2. **预留。** 先固定命中的块，再分配空闲槽位。命中在用块时增加引用计数，
    命中空闲块时还要将它移出空闲队列。若已有 `c` 个 token 的缓存，
    本步需处理 `n` 个 token，则该序列共需 `ceil((c + n) / B)` 个块。

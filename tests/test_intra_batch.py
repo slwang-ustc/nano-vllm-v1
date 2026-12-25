@@ -12,6 +12,7 @@ from nanovllm.sampling_params import SamplingParams
 
 def scheduler(limit=3, budget=2048, blocks=8, chunked=False):
     return Scheduler(Config(None, max_num_seqs=limit, max_num_batched_tokens=budget,
+                            max_model_len=4096 if chunked else budget,
                             num_kvcache_blocks=blocks, chunked_prefill=chunked))
 
 

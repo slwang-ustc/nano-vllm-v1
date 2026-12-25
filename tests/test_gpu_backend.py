@@ -64,7 +64,7 @@ class BackendTests(unittest.TestCase):
         stack.enter_context(patch.object(backend.model_runner.ModelRunner, "exit"))
         self.engine = LLM.simulated(clock=perf_counter, advance=lambda _: None,
                                     max_num_seqs=32, max_num_batched_tokens=2048, num_kvcache_blocks=64,
-                                    hf_config=SimpleNamespace(vocab_size=10001))
+                                    chunked_prefill=True, hf_config=SimpleNamespace(vocab_size=10001))
         self.cfg = self.engine._scheduler_config
         self.runner = backend.ObservedRunner(self.cfg, 0, [], on_phase=None)
         self.engine.model_runner = self.runner
@@ -129,7 +129,7 @@ class BackendTests(unittest.TestCase):
             self.assertTrue(kwargs["enforce_eager"])
             engine = LLM.simulated(clock=perf_counter, advance=lambda _: None,
                                    max_num_seqs=8, max_num_batched_tokens=2048, num_kvcache_blocks=64,
-                                   hf_config=SimpleNamespace(vocab_size=10001))
+                                   chunked_prefill=True, hf_config=SimpleNamespace(vocab_size=10001))
             engine.model_runner = self.backend.ObservedRunner(engine._scheduler_config, 0, [], on_phase=None)
             return engine
 
