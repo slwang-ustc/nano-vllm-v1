@@ -33,7 +33,7 @@ changes **when** the prefix is reused, while the amount reused stays the same.
 With two slots, A and B enter the first batch. A reserves blocks `[0, 1, 2]`.
 B references the same first two blocks and gets its own tail `[0, 1, 3]`.
 A contributes 513 tokens to the forward pass and B contributes just one.
-Both attend to 513 tokens. C later reuses the two committed blocks and also
+Both attend to 513 tokens. C later reuses the two completed blocks and also
 contributes just one token. The whole trial schedules **515 prefill tokens**.
 
 The [scheduler](scheduler.md) counts each request at first admission only.
@@ -67,23 +67,25 @@ once the second half is scheduled to finish the block.
 
 1. **Look up.** The [block manager](../../nanovllm/engine/block_manager.py)
    hashes each complete block's token IDs together with the previous block's
-   hash. It looks in the current batch's temporary index first, then in the
-   global index of committed blocks. At [admission](scheduler.md#waiting-and-preemption)
-   it verifies token IDs and stops at the first miss. Enqueueing checks prompt
-   length and total capacity. Prefix matches determine the work for this step.
+   hash. At [admission](scheduler.md#waiting-and-preemption) it looks up each
+   hash in a single index, `hash_to_block_id`, verifies the token IDs and stops
+   at the first miss. Enqueueing checks prompt length and total capacity.
+   Prefix matches determine the work for this step.
 2. **Reserve.** Pin matching blocks before taking free slots. An active hit
    increments the reference count. An idle hit also leaves the free queue.
    For `c` cached tokens and `n` tokens to process, the sequence needs
    `ceil((c + n) / B)` total blocks. Only blocks with indices in
-   `[c // B, (c + n) // B)` will become full this step. Their hashes enter the
-   temporary index. The writer stays scheduled and later requests can reference
-   these blocks without writing them again.
+   `[c // B, (c + n) // B)` will become full this step. Before the forward pass,
+   `may_append()` indexes these blocks and adds their physical IDs to
+   `pending_block_ids`. The writer stays scheduled. Later requests in the same
+   batch can reference these blocks without writing them again.
 3. **Execute.** At each layer the model projects only the scheduled token
    slices. The [attention layer](../../nanovllm/layers/attention.py) writes
    those keys and values before reading the block tables for paged attention.
    B can therefore use the prefix computed by A at that very layer.
-4. **Commit.** Successful execution publishes the completed blocks to the
-   global prefix index. A sampled token enters KV on its next forward pass.
+4. **Finish the step.** After processing the complete batch successfully,
+   `postprocess()` clears `pending_block_ids`. Later batches can now reuse
+   these blocks. A sampled token enters KV on its next forward pass.
 5. **Release.** Completion or preemption drops references. A zero-reference
    block returns to the free queue and keeps its cached content until reuse.
    Overwriting a slot removes the old hash entry only if it still points to
@@ -93,6 +95,17 @@ This explains how `kv_usage` can reach zero while a later request still gets a
 prefix hit. On an idle engine, `llm.reset_metrics()` preserves cached prefixes.
 Use `llm.reset_scheduler()` to discard logical mappings and start with a cold
 cache while keeping the model and GPU allocations.
+
+### Who can reuse a pending block?
+
+Only the scheduler calls `get_cached_blocks(seq, include_pending=True)` to
+share blocks within the current batch. A default lookup stops at the first
+pending block. If a new copy replaces an older copy in the index, a default
+lookup temporarily misses that block even if the older copy still exists.
+
+A [retry before dispatch](architecture.md#recovering-from-a-failed-step)
+keeps the original batch and its pending IDs. Shutting down the engine,
+including after a possible partial dispatch, clears both the index and the set.
 
 ## Estimate per-GPU capacity
 

@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 from nanovllm import LLM, SamplingParams
 from nanovllm.engine.ipc import BatchPreparationError
+from nanovllm.engine.sequence import Sequence
 
 
 class EngineRecoveryTests(unittest.TestCase):
@@ -14,6 +15,15 @@ class EngineRecoveryTests(unittest.TestCase):
         return [engine.add_request([1] * 512 + [tail], SamplingParams(max_tokens=1))
                 for tail in (7, 8)]
 
+    def assert_cold_batch_discarded(self, engine):
+        bm = engine.scheduler.block_manager
+        self.assertTrue(engine.is_finished())
+        self.assertFalse(bm.used_block_ids)
+        self.assertFalse(bm.hash_to_block_id)
+        self.assertFalse(bm.pending_block_ids)
+        self.assertCountEqual(bm.free_block_ids, range(len(bm.blocks)))
+        self.assertTrue(all(b.ref_count == 0 and b.hash == -1 and not b.token_ids for b in bm.blocks))
+
     def test_retry_keeps_one_batch_and_counts_it_once(self):
         engine = self.engine(num_kvcache_blocks=4)
         ids = self.shared_pair(engine)
@@ -21,9 +31,15 @@ class EngineRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "before compute"):
             engine.step()
         self.assertEqual(engine.get_metrics()["steps"], 0)
-        self.assertFalse(engine.scheduler.block_manager.hash_to_block_id)
+        bm = engine.scheduler.block_manager
+        probe = Sequence([1] * 513)
+        self.assertEqual(bm.pending_block_ids, {0, 1})
+        self.assertCountEqual(bm.hash_to_block_id.values(), [0, 1])
+        self.assertEqual(bm.get_cached_blocks(probe), [])
         self.assertEqual(engine.get_metrics()["kv_blocks_used"], 4)
         outputs, _ = engine.step()
+        self.assertFalse(bm.pending_block_ids)
+        self.assertEqual(bm.get_cached_blocks(probe), [0, 1])
         self.assertEqual([i for i, _ in outputs], ids)
         self.assertTrue(engine.is_finished())
         stats = engine.get_metrics()
@@ -57,9 +73,15 @@ class EngineRecoveryTests(unittest.TestCase):
         engine.model_runner.advance = Mock(side_effect=[RuntimeError("temporary"), None, None])
         with self.assertRaisesRegex(RuntimeError, "temporary"):
             engine.step()
-        self.assertFalse(engine.scheduler.block_manager.hash_to_block_id)
+        bm = engine.scheduler.block_manager
+        probe = Sequence([2] * 300)
+        self.assertEqual(bm.pending_block_ids, {0})
+        self.assertEqual(list(bm.hash_to_block_id.values()), [0])
+        self.assertEqual(bm.get_cached_blocks(probe), [])
         self.assertEqual(engine.step(), ([], 0))
-        self.assertEqual(len(engine.scheduler.block_manager.hash_to_block_id), 1)
+        self.assertFalse(bm.pending_block_ids)
+        self.assertEqual(len(bm.hash_to_block_id), 1)
+        self.assertEqual(bm.get_cached_blocks(probe), [0])
         engine.step()
         stats = engine.get_metrics()
         self.assertEqual((stats["steps"], stats["scheduled_prefill_tokens"]), (3, 300))
@@ -73,7 +95,12 @@ class EngineRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(BatchPreparationError, "encoding"):
             engine.step()
         workers.close.assert_not_called()
+        bm = engine.scheduler.block_manager
+        self.assertEqual(bm.pending_block_ids, {0, 1})
+        self.assertEqual(bm.get_cached_blocks(Sequence([1] * 513)), [])
         self.assertEqual(engine.step()[0], list(zip(ids, [[4], [5]])))
+        self.assertFalse(bm.pending_block_ids)
+        self.assertEqual(bm.get_cached_blocks(Sequence([1] * 513)), [0, 1])
         self.assertIs(runner.call.call_args_list[0].args[1], runner.call.call_args_list[1].args[1])
         self.assertEqual(engine.get_metrics()["steps"], 1)
         engine.exit()
@@ -87,10 +114,30 @@ class EngineRecoveryTests(unittest.TestCase):
             engine.step()
         engine.exit()
         engine.exit()
-        self.assertFalse(engine.scheduler.block_manager.used_block_ids)
-        self.assertTrue(engine.is_finished())
+        self.assert_cold_batch_discarded(engine)
         with self.assertRaises(RuntimeError):
             engine.add_request([1], SamplingParams())
+
+    def test_schedule_failure_discards_blocks_reserved_by_waiting_request(self):
+        engine = self.engine(num_kvcache_blocks=4)
+        self.shared_pair(engine)
+        bm = engine.scheduler.block_manager
+        allocate = bm.allocate
+
+        def fail_after_reservation(*args, **kwargs):
+            allocate(*args, **kwargs)
+            # The writer is still in waiting, before schedule() records the batch.
+            self.assertEqual(bm.pending_block_ids, {0, 1})
+            self.assertCountEqual(bm.hash_to_block_id.values(), [0, 1])
+            raise RuntimeError("interrupted admission")
+
+        with patch.object(bm, "allocate", side_effect=fail_after_reservation):
+            with self.assertRaisesRegex(RuntimeError, "interrupted admission"):
+                engine.step()
+        self.assert_cold_batch_discarded(engine)
+        self.assertEqual(engine.get_metrics()["cancelled_requests"], 2)
+        with self.assertRaises(RuntimeError):
+            engine.step()
 
     def test_new_submissions_cannot_consume_outputs_from_interrupted_generate(self):
         engine = self.engine()
@@ -123,9 +170,7 @@ class EngineRecoveryTests(unittest.TestCase):
                     engine.step()
                 workers.close.assert_called_once_with(terminate=True)
                 runner.exit.assert_called_once()
-                self.assertFalse(engine.scheduler.block_manager.used_block_ids)
-                self.assertFalse(engine.scheduler.block_manager.hash_to_block_id)
-                self.assertTrue(all(b.pending_hash == -1 for b in engine.scheduler.block_manager.blocks))
+                self.assert_cold_batch_discarded(engine)
                 self.assertEqual(engine.get_metrics()["output_tokens"], 0)
                 self.assertEqual(engine.get_metrics()["cancelled_requests"], 2)
                 with self.assertRaises(RuntimeError):

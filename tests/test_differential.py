@@ -9,6 +9,13 @@ from tests.differential.state_checks import run_state_checks
 
 
 class DifferentialTests(unittest.TestCase):
+    def test_trace_records_actual_preemption_victim(self):
+        config = scheduler._config(2, 2, 512, chunked=True)
+        requests = [scheduler.Request(0, 256, 3, token) for token in (7, 8)]
+        classes = (scheduler.Scheduler, scheduler.Sequence, scheduler.SamplingParams)
+        steps = scheduler.trace(classes, config, requests, echo=True)
+        self.assertEqual([(s.tick, s.preempted) for s in steps if s.preempted], [(1, [1])])
+
     def test_step_changes_fail_even_if_token_totals_match(self):
         expected = scheduler.Step(0, [(0, 256, 1, (0, 2))], [0], [])
         for actual in (

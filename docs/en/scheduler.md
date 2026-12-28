@@ -21,9 +21,9 @@ they can process after the scheduler has assigned decode work.
 4. Execute the selected token ranges. Only rows that reach the end of their
    current sequence need logits. A prefill-only step can write KV and produce
    zero output tokens. All ranks then skip the LM head, gather and sampling.
-5. Commit computed blocks, advance the cached length, and append sampled tokens.
-   Each finished request releases its block references. The next step can
-   admit more requests.
+5. Validate the batch order and sampling rows, advance cached lengths and
+   append sampled tokens. Release finished requests' block references and
+   clear the pending block IDs before scheduling the next batch.
 
 ### Why one pass over running requests is enough
 
@@ -52,7 +52,7 @@ blocks, two sequence slots and no early EOS.
 B's first 255 tokens occupy a partial block. B cannot share this block in step 1
 because that step leaves one slot unwritten. In step 2, B will fill the block,
 so a matching request admitted later in step 2 could reuse it if a sequence
-slot were available. The [cache guide](kv-cache.md) explains the commit boundary.
+slot were available. See [who can reuse a pending block](kv-cache.md#who-can-reuse-a-pending-block).
 
 ## Configure the policies
 

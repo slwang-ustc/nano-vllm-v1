@@ -12,9 +12,9 @@ Nano-vLLM-v1 在单台主机上运行一个引擎。引擎维护请求队列和�
 |---|---|---|
 | 提交 | 对文本分词或接收 token ID，创建带请求 ID 的序列，调用 `Scheduler.add()` 校验并一次入队，再记录接收数。 | [LLMEngine](../../nanovllm/engine/llm_engine.py) |
 | 调度 | 先处理解码，再继续未完成的提示词，最后在 token、序列数和缓存限制内接纳新请求。 | [Scheduler](../../nanovllm/engine/scheduler.py) |
-| 预留 | 保留匹配的前缀块，包括本步已安排写满的块，并为剩余 token 分配可写块。 | [BlockManager](../../nanovllm/engine/block_manager.py) |
+| 预留 | 固定匹配的前缀块，分配写入空间，将本步计划写满的块登记到全局索引，供同批后续请求复用。 | [BlockManager](../../nanovllm/engine/block_manager.py) |
 | 执行 | 构建位置、注意力元数据和物理 KV 槽位。完成模型前向后，仅对本步已处理到当前输入末尾的序列采样。 | [ModelRunner](../../nanovllm/engine/model_runner.py) |
-| 提交计算结果 | 将新写满的块发布到全局缓存，推进缓存长度，追加采样 token，释放已完成请求的块引用。 | [Scheduler](../../nanovllm/engine/scheduler.py) |
+| 后处理 | 校验批次，推进缓存长度，追加采样 token，释放已完成请求的块引用，清空待写满的物理块号集合。 | [Scheduler](../../nanovllm/engine/scheduler.py) |
 | 统计 | 记录每步计数。开启明细后，记录各个输出 token 的产生时间。 | [EngineMetrics](../../nanovllm/engine/metrics.py) |
 
 引擎重复以上过程，直到等待队列和运行队列都为空。一次分块预填充可以只推进

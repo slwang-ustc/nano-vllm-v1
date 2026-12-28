@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
-from benchmarks.engine_compare.worker import check_sources, cuda_uuid, engine_settings, measure, read_cases, reset
+from benchmarks.engine_compare.worker import _online, check_sources, cuda_uuid, engine_settings, measure, read_cases, reset
 from benchmarks.runner import SimulationClock
 from benchmarks.workload import workload_fingerprint
 from nanovllm import LLM, SamplingParams
@@ -84,7 +84,31 @@ class CompareWorkerTests(unittest.TestCase):
         self.assertEqual(result["preemptions"], 1)
         self.assertEqual(result["output_tokens"], 6)
         self.assertEqual([len(r["itl_ms"]) for r in result["requests"]], [2, 2])
-        self.assertNotIn("preempt", vars(self.engine.scheduler))
+        self.assertNotIn("_preempt", vars(self.engine.scheduler))
+        self.assertFalse(hasattr(self.engine.scheduler, "preempt"))
+
+    def test_original_scheduler_preemption_is_counted_and_hook_restored(self):
+        # Exercise the original method name without requiring a second checkout.
+        seq = SimpleNamespace(seq_id=1, num_completion_tokens=0)
+        waiting = []
+        preempt = waiting.append
+
+        def postprocess(seqs):
+            seqs[0].num_completion_tokens += 1
+
+        scheduler = SimpleNamespace(waiting=waiting, preempt=preempt, postprocess=postprocess)
+
+        def step():
+            scheduler.preempt(waiting.pop())
+            scheduler.postprocess([waiting.pop()])
+            return [(seq.seq_id, [42])], 1
+
+        engine = SimpleNamespace(scheduler=scheduler, step=step, is_finished=lambda: not waiting,
+                                 add_request=lambda prompt, params: waiting.append(seq))
+        *_, count = _online(engine, [[7]], [None], [0], lambda: None, self.clock, self.clock.advance)
+        self.assertEqual(count, 1)
+        self.assertIs(scheduler.preempt, preempt)
+        self.assertIs(scheduler.postprocess, postprocess)
 
     def test_idle_gap_and_arrival_validation(self):
         result = self.trial(request(1, 1), request(1, 1, 0.25))

@@ -108,7 +108,8 @@ class Replay:
                 raise RuntimeError(f"{case.name} exceeded 256 steps")
         if completed.keys() != self.ids.keys():
             raise AssertionError("Not all requests completed")
-        if any(b.ref_count or b.pending_hash != -1 for b in engine.scheduler.block_manager.blocks):
+        bm = engine.scheduler.block_manager
+        if bm.pending_block_ids or any(b.ref_count for b in bm.blocks):
             raise AssertionError("Outstanding KV references or pending writes")
         metrics = engine.get_metrics()
         check_case(case, self.steps, metrics)

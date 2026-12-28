@@ -86,11 +86,13 @@ and end-to-end latency include both waits.
 | `steps`, `mean_batch_size`, `max_batch_size` | Scheduling steps and the number of sequences selected per step |
 | `kv_usage`, `peak_kv_usage` | Fraction of physical KV blocks in use. The peak is sampled before completed requests release blocks. |
 | `cache.intra_batch_tokens` | Prompt tokens whose blocks another request will finish writing in the same step. |
-| `cache.inter_batch_tokens` | Prompt tokens reused from blocks committed in earlier steps, including blocks still in use. |
+| `cache.inter_batch_tokens` | Prompt tokens reused from blocks filled in earlier steps, including blocks still in use. |
 | `cache.token_hit_rate`, `cache.request_hit_rate` | Reused prompt tokens / original prompt tokens, and requests with any hit / admitted requests. Only first admission counts. |
 
-Cache counts reflect reservations at first admission, including those in a
-subsequently cancelled batch. A retry keeps its original reservations.
+At first admission, a hit on a block in `pending_block_ids` counts as same-step
+reuse. Other hits count as earlier-step reuse. Cancellation leaves those counts
+intact. Retrying the reserved batch or replaying a preempted request does not
+count the hits again.
 `cache.cached_tokens` includes both sources of reuse. In each request record,
 `cached_tokens = intra_batch_tokens + inter_batch_tokens`. To distinguish
 same-step sharing from previously computed KV, compare the two counts in the

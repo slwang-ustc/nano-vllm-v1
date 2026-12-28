@@ -67,8 +67,9 @@ class IntraBatchTests(unittest.TestCase):
                     batch = StepBatch.from_sequences(seqs)
                     if step == 0:
                         self.assertEqual(seqs, requests[:cap])
-                        self.assertFalse(bm.hash_to_block_id)
                         shared = seqs[0].block_table[:2]
+                        self.assertCountEqual(bm.hash_to_block_id.values(), shared)
+                        self.assertEqual(bm.pending_block_ids, set(shared))
                         self.assertTrue(all(x.block_table[:2] == shared for x in seqs))
                         self.assertEqual([bm.blocks[b].ref_count for b in shared], [cap, cap])
                         self.assertEqual(len(bm.used_block_ids), 2 + cap)
@@ -107,10 +108,16 @@ class IntraBatchTests(unittest.TestCase):
         self.assertEqual([q.num_new_tokens for q in second], [213, 1])
         self.assertEqual(b.block_table[:2], a.block_table[:2])
         self.assertNotEqual(b.block_table[-1], a.block_table[-1])
+        bm = s.block_manager
+        probe = Sequence(prefix + [1000])
+        self.assertEqual(bm.pending_block_ids, {a.block_table[1]})
+        self.assertEqual(bm.get_cached_blocks(probe), a.block_table[:1])
+        self.assertEqual(bm.get_cached_blocks(probe, include_pending=True), a.block_table[:2])
         self.assertEqual(s.cache_stats["inter_batch_tokens"], 256)
         self.assertEqual(s.cache_stats["intra_batch_tokens"], 256)
         s.postprocess(second, [1, 2], [0, 1])
         self.assertTrue(a.is_finished)
+        self.assertEqual(bm.get_cached_blocks(probe), b.block_table[:2])
         self.assertEqual([s.block_manager.blocks[i].ref_count for i in b.block_table], [1, 1, 1])
         s.postprocess(s.schedule(), [3], [0])
         self.assertTrue(s.is_finished())

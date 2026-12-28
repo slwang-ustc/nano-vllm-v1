@@ -155,7 +155,9 @@ def _online(engine, prompts, params, arrivals, sync, clock, sleep):
     # Both engines append to waiting in add_request. Only V1 returns an ID.
     scheduler = engine.scheduler
     postprocess = scheduler.postprocess
-    preempt = scheduler.preempt
+    # Original Nano-vLLM and older V1 versions call preempt().
+    preempt_name = "_preempt" if hasattr(scheduler, "_preempt") else "preempt"
+    preempt = getattr(scheduler, preempt_name)
     preemptions = 0
     indices = {}
     results = [None] * len(prompts)
@@ -179,7 +181,7 @@ def _online(engine, prompts, params, arrivals, sync, clock, sleep):
                 raise RuntimeError("Unexpected number of tokens emitted in a step")
             events[indices[seq.seq_id]].append(now)
 
-    with patch.object(scheduler, "postprocess", observe), patch.object(scheduler, "preempt", count_preemption):
+    with patch.object(scheduler, "postprocess", observe), patch.object(scheduler, preempt_name, count_preemption):
         sync()
         start = clock()
         i = steps = 0

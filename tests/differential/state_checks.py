@@ -71,6 +71,7 @@ def _check_batch(scheduler: Scheduler, batch: list[Sequence], memory: dict[int, 
     bm = scheduler.block_manager
     size = bm.block_size
     writes = set()
+    full_writes = set()
     checks = 0
     for seq in batch:
         cached, end = seq.num_cached_tokens, seq.num_context_tokens
@@ -93,11 +94,14 @@ def _check_batch(scheduler: Scheduler, batch: list[Sequence], memory: dict[int, 
                 memory[physical] = seq.token_ids[:stop]
             if stop - start == size:
                 assert block.token_ids == seq.token_ids[start:stop], f"incorrect tokens in block {physical}"
-                assert (block.hash != -1) != (block.pending_hash != -1), "invalid full block state"
-                assert (block.pending_hash != -1) == (physical in writes), "missing same-step writer"
+                assert block.hash != -1, "missing full block hash"
+                if stop > cached:
+                    full_writes.add(physical)
+                assert (physical in bm.pending_block_ids) == (physical in full_writes), "missing same-step writer"
             else:
-                assert block.hash == block.pending_hash == -1, "indexed an incomplete block"
+                assert block.hash == -1, "indexed an incomplete block"
                 assert block.ref_count == 1, "shared an incomplete block"
+    assert bm.pending_block_ids == full_writes, "pending blocks differ from this batch's full writes"
     return checks, work
 
 
@@ -142,7 +146,7 @@ def _exercise(seed: int, *, unbounded: bool) -> dict[str, int]:
         sampled += len(indices)
         scheduler.postprocess(batch, [rng.randint(1, 4) for _ in indices], indices)
         _check_ownership(scheduler)
-        assert all(b.pending_hash == -1 for b in bm.blocks), "pending write after postprocess"
+        assert not bm.pending_block_ids, "pending write after postprocess"
         for seq in batch:
             count, reason = requests[seq]
             done = seq.num_completion_tokens == count

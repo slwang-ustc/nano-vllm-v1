@@ -14,9 +14,9 @@ allocating model weights.
 |---|---|---|
 | Submit | Tokenize text or accept token IDs, create sequences with request IDs, then call `Scheduler.add()` to validate and enqueue the submission before counting it. | [LLMEngine](../../nanovllm/engine/llm_engine.py) |
 | Schedule | Prioritize decode, continue partial prompts and admit new requests within token, sequence and cache limits. | [Scheduler](../../nanovllm/engine/scheduler.py) |
-| Reserve | Pin matching blocks, including those scheduled to become full in this step, and reserve writable blocks for the remaining tokens. | [BlockManager](../../nanovllm/engine/block_manager.py) |
+| Reserve | Pin matching blocks, allocate space for writes and index the blocks that will become full this step so later rows can share them. | [BlockManager](../../nanovllm/engine/block_manager.py) |
 | Execute | Build positions, attention metadata and physical KV slots. Run the model, then sample only rows that have reached the end of their current input. | [ModelRunner](../../nanovllm/engine/model_runner.py) |
-| Commit | Publish computed full blocks to the global cache, advance cached lengths, append sampled tokens and release completed requests. | [Scheduler](../../nanovllm/engine/scheduler.py) |
+| Postprocess | Validate the batch, advance cached lengths, append sampled tokens, release finished requests' block references and clear pending block IDs. | [Scheduler](../../nanovllm/engine/scheduler.py) |
 | Observe | Record step counts and, when enabled, the times at which output tokens became available. | [EngineMetrics](../../nanovllm/engine/metrics.py) |
 
 The engine runs this loop until both queues are empty. A partial prefill can

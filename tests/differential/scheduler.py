@@ -107,13 +107,15 @@ def trace(classes, config, requests, *, echo, observed=None):
     capacity = config.kvcache_block_size * config.num_kvcache_blocks
     indices = {} if observed is None else observed
     victims, steps = [], []
-    preempt = engine.preempt
+    # The pinned scheduler calls preempt() while current V1 calls _preempt().
+    preempt_name = "_preempt" if hasattr(engine, "_preempt") else "preempt"
+    preempt = getattr(engine, preempt_name)
 
     def record_victim(seq):
         victims.append(indices[seq])
         preempt(seq)
 
-    engine.preempt = record_victim
+    setattr(engine, preempt_name, record_victim)
     for tick in range(200):
         for index, req in enumerate(requests):
             if req.arrival == tick:

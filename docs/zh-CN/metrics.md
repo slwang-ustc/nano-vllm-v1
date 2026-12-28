@@ -81,10 +81,11 @@ finally:
 | `steps`、`mean_batch_size`、`max_batch_size` | 调度步数、每步选中的序列数均值和最大值 |
 | `kv_usage`、`peak_kv_usage` | 在用物理 KV 块的比例。峰值在已完成请求释放块之前采样。 |
 | `cache.intra_batch_tokens` | 同批复用的输入 token 数。共享的块由另一个请求在本步写满。 |
-| `cache.inter_batch_tokens` | 跨批复用的输入 token 数。缓存块在之前的步骤已提交，可能仍在使用中。 |
+| `cache.inter_batch_tokens` | 跨批复用的输入 token 数。缓存块在之前的步骤已写满，可能仍在使用中。 |
 | `cache.token_hit_rate`、`cache.request_hit_rate` | 复用的输入 token 数占原始输入 token 数的比例，以及至少命中一次的请求占已准入请求的比例。各请求仅在首次准入时计入。 |
 
-缓存计数反映首次准入时预留的复用量，即使该批随后被取消也会保留。重试沿用原有预留，不会重复计数。
+首次准入时，若命中的物理块号在 `pending_block_ids` 中，就计为同批复用，其余命中计为跨批复用。
+即使该批随后被取消，计数也会保留。原批次重试和抢占后重算均不会重复计数。
 `cache.cached_tokens` 包含两种来源的复用。每条请求明细也满足
 `cached_tokens = intra_batch_tokens + inter_batch_tokens`。
 可通过[三请求实验](kv-cache.md)区分本步共享与复用先前计算的 KV。

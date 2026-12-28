@@ -32,10 +32,16 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(free, set(range(len(bm.blocks))) - set(refs))
         for i, block in enumerate(bm.blocks):
             self.assertEqual(block.ref_count, refs[i])
+        pending = set()
         for seq in s.running:
             self.assertEqual(len(seq.block_table), seq.num_current_blocks)
-            for i in seq.block_table[seq.num_cached_blocks:]:
+            full = seq.num_context_tokens // bm.block_size
+            pending.update(seq.block_table[seq.num_cached_blocks:full])
+            for i in seq.block_table[:full]:
+                self.assertNotEqual(bm.blocks[i].hash, -1)
+            for i in seq.block_table[full:]:
                 self.assertEqual(bm.blocks[i].hash, -1)
+        self.assertEqual(bm.pending_block_ids, pending)
         for h, block_id in bm.hash_to_block_id.items():
             self.assertEqual(bm.blocks[block_id].hash, h)
 
@@ -69,7 +75,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(s.cache_stats["requests"], len(seqs))
         self.assertEqual(s.preemptions, sum(seq.preemptions for seq in seqs))
 
-    def test_partial_block_published_only_after_forward(self):
+    def test_partial_block_indexed_by_the_chunk_that_fills_it(self):
         s = scheduler(budget=128, chunked_prefill=True)
         seq = submit(s, 300)
         self.assertEqual(self.step(s), ([128], []))
@@ -288,12 +294,12 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(first.block_table, [0, 1])
         self.assertEqual(second.block_table, [0, 2])
         self.assertEqual(s.block_manager.blocks[0].ref_count, 2)
-        # A separate probe cannot see the in-flight writer. Bad results must
-        # neither publish its block nor drop either reference.
+        # A bad result must keep the block pending and both references pinned.
         probe = Sequence([7] * 257)
         self.assertEqual(s.block_manager.get_cached_blocks(probe), [])
+        self.assertEqual(s.block_manager.get_cached_blocks(probe, include_pending=True), [0])
         with self.assertRaises(RuntimeError):
-            s.preempt(first)
+            s._preempt(first)
         with self.assertRaises(ValueError):
             s.postprocess([second], [1], [0])
         with self.assertRaises(ValueError):
@@ -305,6 +311,29 @@ class SchedulerTests(unittest.TestCase):
         s.postprocess(batch, [1, 1], [0, 1])
         self.assertEqual(s.block_manager.get_cached_blocks(probe), [0])
         self.assertEqual(s.cache_stats["intra_batch_tokens"], 256)
+        self.check_blocks(s)
+
+    def test_pending_copy_temporarily_hides_the_previous_mapping(self):
+        s = scheduler(blocks=3)
+        bm = s.block_manager
+        probe = Sequence([7] * 257)
+        submit(s, 256)
+        self.step(s)
+        self.assertEqual(bm.get_cached_blocks(probe), [0])
+
+        # The last block needs logits, so the writer creates a new physical copy.
+        writer = submit(s, 256)
+        reader = submit(s, 257)
+        batch = s.schedule()
+        self.assertEqual(writer.block_table, [1])
+        self.assertEqual(reader.block_table, [1, 2])
+        self.assertEqual(bm.blocks[0].hash, bm.blocks[1].hash)
+        self.assertEqual(bm.pending_block_ids, {1})
+        self.assertEqual(bm.get_cached_blocks(probe), [])
+        self.assertEqual(bm.get_token_layout(probe), (0, 0, 257))
+        self.assertEqual(reader.intra_batch_tokens, 256)
+        s.postprocess(batch, [1, 1], [0, 1])
+        self.assertEqual(bm.get_cached_blocks(probe), [1])
         self.check_blocks(s)
 
     def test_recycling_a_duplicate_preserves_the_other_copy(self):
@@ -328,6 +357,8 @@ class SchedulerTests(unittest.TestCase):
         submit(s, 257)
         self.assertEqual(self.step(s), ([256, 1], [0, 1]))
         self.assertEqual(s.cache_stats["intra_batch_tokens"], 256)
+        # Recycling block 0 for the reader's tail must preserve the new mapping.
+        self.assertEqual(s.block_manager.get_cached_blocks(Sequence([7] * 257)), [1])
         self.check_blocks(s)
 
     def test_decode_can_complete_a_shared_prefix(self):
@@ -367,14 +398,20 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(s.cache_stats["cached_tokens"], 8)
         self.assertEqual(s.cache_stats["token_hit_rate"], 0.8)
 
-    def test_invalid_output_cannot_publish_uncomputed_blocks(self):
+    def test_invalid_output_leaves_blocks_pending_until_valid_postprocess(self):
         s = scheduler(budget=256, chunked_prefill=True)
+        bm = s.block_manager
+        probe = Sequence([7] * 257)
         submit(s, 257)
         batch = s.schedule()
         with self.assertRaises(ValueError):
             s.postprocess(batch, [1], [0])
-        self.assertFalse(s.block_manager.hash_to_block_id)
+        self.assertEqual(bm.pending_block_ids, {0})
+        self.assertEqual(bm.get_cached_blocks(probe, include_pending=True), [0])
+        self.assertEqual(bm.get_cached_blocks(probe), [])
         s.postprocess(batch, [], [])
+        self.assertFalse(bm.pending_block_ids)
+        self.assertEqual(bm.get_cached_blocks(probe), [0])
         self.assertEqual(self.step(s), ([1], [0]))
 
     def test_adaptive_limit_shrinks_without_evicting_running_work(self):
