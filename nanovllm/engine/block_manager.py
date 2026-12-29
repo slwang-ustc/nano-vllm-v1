@@ -52,7 +52,11 @@ class BlockManager:
             block_ids = self.hash_to_block_ids.get(h)
             if not block_ids:
                 break
-            block_id = next((bid for bid in reversed(block_ids) if self.blocks[bid].token_ids == tokens), None)
+            block_id = None
+            for bid in reversed(block_ids):
+                if self.blocks[bid].token_ids == tokens:
+                    block_id = bid
+                    break
             if block_id is None:
                 break
             prefix_cached_blocks.append(block_id)
