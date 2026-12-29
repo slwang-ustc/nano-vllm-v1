@@ -78,7 +78,7 @@ class EngineMetrics:
         self.prefill += scheduler.last_prefill_tokens
         self.decode += scheduler.last_decode_tokens
         self.last_step = {
-            "batch_limit": scheduler.batch_limit,
+            "batch_limit": scheduler.batched_seqs_limit,
             "batch_size": len(seqs),
             "prefill_budget": scheduler.prefill_budget,
             "prefill_tokens": scheduler.last_prefill_tokens,

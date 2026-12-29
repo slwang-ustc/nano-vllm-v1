@@ -33,10 +33,11 @@ class Scheduler:
         self._requests = self._hit_requests = 0
         self._prompt_tokens = self._cached_tokens = 0
         self._intra_batch_tokens = 0
-        self.preemptions = self._previous_preemptions = 0
-        self.batch_limit = self.max_num_seqs
+        self.preemptions = 0
+        self._preempted_this_step = False
+        self.batched_seqs_limit = self.max_num_seqs
         if self.adaptive_batching:
-            self.batch_limit = min(8, max(1, self.max_num_seqs // 2))
+            self.batched_seqs_limit = min(8, max(1, self.max_num_seqs // 2))
         self.prefill_budget = self.max_num_batched_tokens
         self.last_prefill_tokens = self.last_decode_tokens = 0
 
@@ -69,15 +70,28 @@ class Scheduler:
             request.block_size = bm.block_size
         self.waiting.extend(seqs)
 
-    def _update_batch_limit(self):
+    def _record_cache_stats(self, seq: Sequence, intra_batch_tokens: int) -> None:
+        """Count prompt reuse only on first admission, even if the request is replayed."""
+        if seq.preemptions:
+            return
+        seq.cached_prompt_tokens = seq.num_cached_tokens
+        seq.intra_batch_tokens = intra_batch_tokens
+        self._intra_batch_tokens += intra_batch_tokens
+        self._requests += 1
+        self._hit_requests += int(seq.cached_prompt_tokens > 0)
+        self._prompt_tokens += seq.num_prompt_tokens
+        self._cached_tokens += seq.cached_prompt_tokens
+
+    def _update_batched_seqs_limit(self) -> None:
         if not self.adaptive_batching:
             return
         bm = self.block_manager
         usage = len(bm.used_block_ids) / len(bm.blocks)
-        if self.preemptions != self._previous_preemptions or usage >= 0.9:
-            self.batch_limit = max(1, self.batch_limit // 2)
+        if self._preempted_this_step or usage >= 0.9:
+            self.batched_seqs_limit = max(1, self.batched_seqs_limit // 2)
         elif self.waiting and usage <= 0.7:
-            self.batch_limit = min(self.max_num_seqs, self.batch_limit + max(1, self.max_num_seqs // 32))
+            increment = max(1, self.max_num_seqs // 32)
+            self.batched_seqs_limit = min(self.max_num_seqs, self.batched_seqs_limit + increment)
 
     def _begin_prefill(self, remaining: int) -> int:
         """Set one shared budget for unfinished prefills and new admissions."""
@@ -91,73 +105,67 @@ class Scheduler:
     def schedule(self) -> list[Sequence]:
         if self._inflight:
             raise RuntimeError("Finish the current batch before scheduling another step")
-        self._update_batch_limit()
-        self._previous_preemptions = self.preemptions
+        # Adjust the limit using the previous step's flag before starting this step.
+        self._update_batched_seqs_limit()
+        self._preempted_this_step = False
         bm = self.block_manager
         scheduled: list[Sequence] = []
-        budget = self.max_num_batched_tokens
+        token_budget = self.max_num_batched_tokens
 
         # Schedule running requests first.
         in_prefill = False
-        while len(scheduled) < len(self.running) and budget:
+        while len(scheduled) < len(self.running) and token_budget:
             seq = self.running[len(scheduled)]
-            pending = len(seq) - seq.num_cached_tokens
-            if not seq.num_completion_tokens or pending != 1:
+            num_pending_tokens = len(seq) - seq.num_cached_tokens
+            if not seq.num_completion_tokens or num_pending_tokens != 1:
                 # An unfinished chunk spent the previous step's entire prefill
                 # budget, so only the last running sequence can be partial.
                 assert seq is self.running[-1]
-                budget = self._begin_prefill(budget)
+                token_budget = self._begin_prefill(token_budget)
                 in_prefill = True
-            n = min(pending, budget)
+            num_new_tokens = min(num_pending_tokens, token_budget)
 
             # Reclaim unscheduled tails until the whole planned chunk fits.
-            while not bm.can_append(seq, n):
-                victim = self.running.pop()
-                self._preempt(victim)
-                if victim is seq:
+            while not bm.can_append(seq, num_new_tokens):
+                preempted_seq = self.running.pop()
+                self._preempt(preempted_seq)
+                if preempted_seq is seq:
                     break
 
             # Self-preemption leaves only already scheduled requests in running.
             if seq.status == SequenceStatus.WAITING:
                 break
-            seq.num_new_tokens = n
+            seq.num_new_tokens = num_new_tokens
             bm.may_append(seq)
             scheduled.append(seq)
-            budget -= n
+            token_budget -= num_new_tokens
 
         if not in_prefill:
-            budget = self._begin_prefill(budget)
+            token_budget = self._begin_prefill(token_budget)
 
         # Schedule waiting requests in order only if this step had no preemptions.
-        if self.preemptions == self._previous_preemptions:
-            while self.waiting and budget and len(self.running) < self.batch_limit:
+        if not self._preempted_this_step:
+            while self.waiting and token_budget and len(self.running) < self.batched_seqs_limit:
                 seq = self.waiting[0]
-                prefix = bm.get_cached_blocks(seq, include_pending=True)
-                _, idle_tokens, n = bm.get_token_layout(seq, prefix)
-                if self.enable_chunked:
-                    n = min(n, budget)
-                elif n > budget:
-                    # A fresh step can fit any legal history, including a replay.
+                prefix_cached_blocks = bm.get_prefix_cached_blocks(seq)
+                num_pending_tokens = len(seq) - len(prefix_cached_blocks) * bm.block_size
+
+                if not self.enable_chunked and num_pending_tokens > token_budget:
                     break
-                if not bm.can_allocate(idle_tokens + n):
+                num_new_tokens = min(num_pending_tokens, token_budget)
+                if not bm.can_allocate(prefix_cached_blocks, num_new_tokens):
                     break
-                seq.num_new_tokens = n
-                intra_batch_tokens = bm.allocate(seq, prefix)
-                if not seq.preemptions:
-                    seq.cached_prompt_tokens = seq.num_cached_tokens
-                    seq.intra_batch_tokens = intra_batch_tokens
-                    self._intra_batch_tokens += intra_batch_tokens
-                    self._requests += 1
-                    self._hit_requests += int(seq.cached_prompt_tokens > 0)
-                    self._prompt_tokens += seq.num_prompt_tokens
-                    self._cached_tokens += seq.cached_prompt_tokens
+
+                seq.num_new_tokens = num_new_tokens
+                intra_batch_tokens = bm.allocate(seq, prefix_cached_blocks)
+                self._record_cache_stats(seq, intra_batch_tokens)
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
                 self.running.append(seq)
                 scheduled.append(seq)
-                budget -= n
+                token_budget -= num_new_tokens
 
-        self.last_prefill_tokens = self.prefill_budget - budget
+        self.last_prefill_tokens = self.prefill_budget - token_budget
         if not scheduled and not self.is_finished():
             raise RuntimeError("No schedulable work despite pending requests")
         self._inflight = tuple(scheduled)
@@ -171,6 +179,7 @@ class Scheduler:
         self.block_manager.deallocate(seq)
         seq.preemptions += 1
         self.preemptions += 1
+        self._preempted_this_step = True
         self.waiting.appendleft(seq)
 
     def abort(self):

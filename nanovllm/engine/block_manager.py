@@ -40,10 +40,10 @@ class BlockManager:
         h.update(np.asarray(token_ids, dtype=np.int64).tobytes())
         return h.intdigest()
 
-    def get_cached_blocks(self, seq: Sequence, *, include_pending: bool = False) -> list[int]:
-        """Match full prefix blocks, leaving at least one input token for the LM head."""
+    def get_prefix_cached_blocks(self, seq: Sequence) -> list[int]:
+        """Match indexed prefixes, including pending writes, leaving one token for logits."""
         assert not seq.block_table
-        prefix = []
+        prefix_cached_blocks = []
         h = -1
         for i in range((len(seq) - 1) // self.block_size):
             tokens = seq.block(i)
@@ -51,27 +51,19 @@ class BlockManager:
             block_id = self.hash_to_block_id.get(h)
             if block_id is None or self.blocks[block_id].token_ids != tokens:
                 break
-            # A newly indexed copy can temporarily hide an older one from probes.
-            if not include_pending and block_id in self.pending_block_ids:
-                break
-            prefix.append(block_id)
-        return prefix
+            prefix_cached_blocks.append(block_id)
+        return prefix_cached_blocks
 
-    def get_token_layout(self, seq: Sequence, prefix: list[int] | None = None) -> tuple[int, int, int]:
-        """Return reusable active tokens, reusable idle tokens, and uncached tokens."""
-        if prefix is None:
-            prefix = self.get_cached_blocks(seq)
-        idle = sum(self.blocks[i].ref_count == 0 for i in prefix)
-        active = len(prefix) - idle
-        return active * self.block_size, idle * self.block_size, len(seq) - len(prefix) * self.block_size
+    def can_allocate(self, prefix_cached_blocks: list[int], num_new_tokens: int) -> bool:
+        """Count idle prefix hits and new blocks against the free pool."""
+        num_cached_free_blocks = sum(self.blocks[i].ref_count == 0 for i in prefix_cached_blocks)
+        num_new_blocks = (num_new_tokens + self.block_size - 1) // self.block_size
+        return num_cached_free_blocks + num_new_blocks <= len(self.free_block_ids)
 
-    def can_allocate(self, num_tokens: int) -> bool:
-        return num_tokens <= len(self.free_block_ids) * self.block_size
-
-    def allocate(self, seq: Sequence, prefix: list[int]) -> int:
+    def allocate(self, seq: Sequence, prefix_cached_blocks: list[int]) -> int:
         """Pin prefix blocks before reserving writes. Return tokens shared within this step."""
         intra_batch_tokens = 0
-        for block_id in prefix:
+        for block_id in prefix_cached_blocks:
             block = self.blocks[block_id]
             if block_id in self.pending_block_ids:
                 intra_batch_tokens += self.block_size
@@ -80,7 +72,7 @@ class BlockManager:
                 self.used_block_ids.add(block_id)
             block.ref_count += 1
             seq.block_table.append(block_id)
-        seq.num_cached_tokens = len(prefix) * self.block_size
+        seq.num_cached_tokens = len(prefix_cached_blocks) * self.block_size
         self.may_append(seq)
         return intra_batch_tokens
 

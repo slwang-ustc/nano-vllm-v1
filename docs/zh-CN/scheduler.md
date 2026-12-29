@@ -98,7 +98,8 @@ KV 使用率是正在使用的物理块数占总块数的比例。
 | 其他情况 | 保持当前上限 |
 
 下调软上限会推迟新请求准入。已经运行的序列保留原有位置，
-所以 `running` 可以暂时超过 `batch_limit`。
+所以 `running` 的长度可以暂时超过 `Scheduler.batched_seqs_limit`。
+每步的压测记录沿用字段名 `batch_limit`。
 
 ### 动态分块预填充
 

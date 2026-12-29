@@ -65,28 +65,35 @@ once the second half is scheduled to finish the block.
 
 ## Life of a block
 
-1. **Look up.** The [block manager](../../nanovllm/engine/block_manager.py)
+1. **Look up.** Enqueueing checks prompt length and total capacity.
+   The [block manager](../../nanovllm/engine/block_manager.py)
    hashes each complete block's token IDs together with the previous block's
    hash. At [admission](scheduler.md#waiting-and-preemption) it looks up each
    hash in a single index, `hash_to_block_id`, verifies the token IDs and stops
-   at the first miss. Enqueueing checks prompt length and total capacity.
-   Prefix matches determine the work for this step.
-2. **Reserve.** Pin matching blocks before taking free slots. An active hit
-   increments the reference count. An idle hit also leaves the free queue.
+   at the first miss. The scheduler keeps the matching physical block IDs
+   in `prefix_cached_blocks` for this admission attempt only.
+2. **Check capacity.** `can_allocate(prefix_cached_blocks, num_new_tokens)`
+   counts one free block per idle hit plus `ceil(num_new_tokens / B)` blocks
+   for new writes. Active hits need no extra space. If the request must wait,
+   the scheduler repeats the lookup on the next attempt because another
+   request may have overwritten an idle block.
+3. **Reserve.** Once the checks pass, `allocate()` pins the same blocks by
+   increasing their reference counts and removing idle hits from the free
+   queue before allocating space for new writes.
    For `c` cached tokens and `n` tokens to process, the sequence needs
    `ceil((c + n) / B)` total blocks. Only blocks with indices in
    `[c // B, (c + n) // B)` will become full this step. Before the forward pass,
    `may_append()` indexes these blocks and adds their physical IDs to
    `pending_block_ids`. The writer stays scheduled. Later requests in the same
    batch can reference these blocks without writing them again.
-3. **Execute.** At each layer the model projects only the scheduled token
+4. **Execute.** At each layer the model projects only the scheduled token
    slices. The [attention layer](../../nanovllm/layers/attention.py) writes
    those keys and values before reading the block tables for paged attention.
    B can therefore use the prefix computed by A at that very layer.
-4. **Finish the step.** After processing the complete batch successfully,
+5. **Finish the step.** After processing the complete batch successfully,
    `postprocess()` clears `pending_block_ids`. Later batches can now reuse
    these blocks. A sampled token enters KV on its next forward pass.
-5. **Release.** Completion or preemption drops references. A zero-reference
+6. **Release.** Completion or preemption drops references. A zero-reference
    block returns to the free queue and keeps its cached content until reuse.
    Overwriting a slot removes the old hash entry only if it still points to
    that slot. Blocks in use by another sequence remain pinned.
@@ -98,10 +105,13 @@ cache while keeping the model and GPU allocations.
 
 ### Who can reuse a pending block?
 
-Only the scheduler calls `get_cached_blocks(seq, include_pending=True)` to
-share blocks within the current batch. A default lookup stops at the first
-pending block. If a new copy replaces an older copy in the index, a default
-lookup temporarily misses that block even if the older copy still exists.
+`get_prefix_cached_blocks(seq)` returns matching blocks as soon as they enter the
+index, including those in `pending_block_ids`. If a new copy replaces an
+older mapping, lookups immediately return the new block ID.
+
+Only rows in the same batch can use the pending KV. A lookup alone cannot
+confirm that the model has written it. The scheduler waits for the complete
+batch to finish before scheduling the next one.
 
 A [retry before dispatch](architecture.md#recovering-from-a-failed-step)
 keeps the original batch and its pending IDs. Shutting down the engine,

@@ -258,8 +258,13 @@ class SchedulerTests(unittest.TestCase):
                     self.assertFalse(any(s.cache_stats.values()))
                     query = submit(s, n)
                     expected = (n - 1) // size * size
+                    bm = s.block_manager
                     for _ in range(2):
-                        self.assertEqual(s.block_manager.get_token_layout(query), (0, expected, n - expected))
+                        prefix = bm.get_prefix_cached_blocks(query)
+                        self.assertEqual(len(prefix) * size, expected)
+                        self.assertTrue(all(bm.blocks[i].ref_count == 0 for i in prefix))
+                        self.assertTrue(bm.can_allocate(prefix, n - expected))
+                    self.assertFalse(query.block_table)
                     self.assertEqual(s.cache_stats["requests"], 0)
                     with self.assertRaises(RuntimeError):
                         s.reset_stats()
@@ -268,13 +273,52 @@ class SchedulerTests(unittest.TestCase):
                     self.assertEqual(s.cache_stats["token_hit_rate"], expected / n)
                     self.assertEqual(s.cache_stats["request_hit_rate"], float(expected > 0))
 
+    def test_admission_counts_only_idle_hits_and_rounds_up_new_blocks(self):
+        s = scheduler(size=4, blocks=4)
+        bm = s.block_manager
+        submit(s, 8)
+        self.step(s)
+        # Keep the first prefix block active and leave the second one idle.
+        submit(s, 5, outputs=2)
+        self.step(s)
+        query = submit(s, 13)
+        prefix = bm.get_prefix_cached_blocks(query)
+        self.assertEqual([bm.blocks[i].ref_count for i in prefix], [1, 0])
+        free = list(bm.free_block_ids)
+        self.assertEqual(len(free), 2)
+        self.assertTrue(bm.can_allocate(prefix, 4))
+        self.assertFalse(bm.can_allocate(prefix, 5))
+        self.assertEqual(list(bm.free_block_ids), free)
+        self.assertEqual([bm.blocks[i].ref_count for i in prefix], [1, 0])
+        self.assertEqual(self.step(s), ([1], [0]))
+        self.assertEqual(list(s.waiting), [query])
+        self.assertEqual(self.step(s), ([5], [0]))
+        self.assertEqual(query.cached_prompt_tokens, 8)
+
+    def test_waiter_rechecks_idle_prefix_after_decode_reuses_its_block(self):
+        s = scheduler(size=4, blocks=2)
+        bm = s.block_manager
+        submit(s, 4, token=7)
+        self.step(s)
+        submit(s, 4, outputs=2, token=2)
+        waiter = submit(s, 5, token=7)
+        # The idle hit and private tail would need two free blocks. Only one remains.
+        self.assertEqual(self.step(s), ([4], [0]))
+        self.assertEqual(bm.get_prefix_cached_blocks(waiter), [0])
+        self.assertFalse(waiter.block_table)
+        self.assertEqual(self.step(s), ([1], [0]))
+        self.assertEqual(bm.get_prefix_cached_blocks(waiter), [])
+        self.assertEqual(self.step(s), ([5], [0]))
+        self.assertEqual(waiter.cached_prompt_tokens, 0)
+
     def test_shared_live_prefix_and_release(self):
         s = scheduler()
         first = submit(s, 257, outputs=2)
         self.step(s)
         shared = first.block_table[0]
         other = submit(s, 257, outputs=2)
-        self.assertEqual(s.block_manager.get_token_layout(other), (256, 0, 1))
+        self.assertEqual(s.block_manager.get_prefix_cached_blocks(other), [shared])
+        self.assertEqual(s.block_manager.blocks[shared].ref_count, 1)
         self.assertEqual(self.step(s), ([1, 1], [0, 1]))
         self.assertTrue(first.is_finished)
         self.assertEqual(other.block_table[0], shared)
@@ -285,7 +329,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(s.cache_stats["request_hit_rate"], 0.5)
         self.assertEqual(s.cache_stats["token_hit_rate"], 256 / 514)
 
-    def test_cold_duplicates_share_only_inside_the_scheduled_batch(self):
+    def test_shared_prefix_stays_pending_until_the_whole_batch_succeeds(self):
         s = scheduler(blocks=3)
         first = submit(s, 257)
         second = submit(s, 257)
@@ -293,11 +337,12 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual([seq.num_new_tokens for seq in batch], [257, 1])
         self.assertEqual(first.block_table, [0, 1])
         self.assertEqual(second.block_table, [0, 2])
-        self.assertEqual(s.block_manager.blocks[0].ref_count, 2)
+        bm = s.block_manager
+        self.assertEqual(bm.blocks[0].ref_count, 2)
         # A bad result must keep the block pending and both references pinned.
         probe = Sequence([7] * 257)
-        self.assertEqual(s.block_manager.get_cached_blocks(probe), [])
-        self.assertEqual(s.block_manager.get_cached_blocks(probe, include_pending=True), [0])
+        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0])
+        self.assertEqual(bm.pending_block_ids, {0})
         with self.assertRaises(RuntimeError):
             s._preempt(first)
         with self.assertRaises(ValueError):
@@ -306,20 +351,22 @@ class SchedulerTests(unittest.TestCase):
             s.postprocess(batch, [1], [0])
         with self.assertRaises(RuntimeError):
             s.schedule()
-        self.assertEqual(s.block_manager.get_cached_blocks(probe), [])
+        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0])
+        self.assertEqual(bm.pending_block_ids, {0})
         self.check_blocks(s)
         s.postprocess(batch, [1, 1], [0, 1])
-        self.assertEqual(s.block_manager.get_cached_blocks(probe), [0])
+        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0])
+        self.assertFalse(bm.pending_block_ids)
         self.assertEqual(s.cache_stats["intra_batch_tokens"], 256)
         self.check_blocks(s)
 
-    def test_pending_copy_temporarily_hides_the_previous_mapping(self):
+    def test_pending_copy_immediately_replaces_the_previous_mapping(self):
         s = scheduler(blocks=3)
         bm = s.block_manager
         probe = Sequence([7] * 257)
         submit(s, 256)
         self.step(s)
-        self.assertEqual(bm.get_cached_blocks(probe), [0])
+        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0])
 
         # The last block needs logits, so the writer creates a new physical copy.
         writer = submit(s, 256)
@@ -329,11 +376,12 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(reader.block_table, [1, 2])
         self.assertEqual(bm.blocks[0].hash, bm.blocks[1].hash)
         self.assertEqual(bm.pending_block_ids, {1})
-        self.assertEqual(bm.get_cached_blocks(probe), [])
-        self.assertEqual(bm.get_token_layout(probe), (0, 0, 257))
+        self.assertEqual(bm.get_prefix_cached_blocks(probe), [1])
+        self.assertEqual(bm.blocks[1].ref_count, 2)
         self.assertEqual(reader.intra_batch_tokens, 256)
         s.postprocess(batch, [1, 1], [0, 1])
-        self.assertEqual(bm.get_cached_blocks(probe), [1])
+        self.assertEqual(bm.get_prefix_cached_blocks(probe), [1])
+        self.assertEqual(bm.blocks[1].ref_count, 0)
         self.check_blocks(s)
 
     def test_recycling_a_duplicate_preserves_the_other_copy(self):
@@ -358,7 +406,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.step(s), ([256, 1], [0, 1]))
         self.assertEqual(s.cache_stats["intra_batch_tokens"], 256)
         # Recycling block 0 for the reader's tail must preserve the new mapping.
-        self.assertEqual(s.block_manager.get_cached_blocks(Sequence([7] * 257)), [1])
+        self.assertEqual(s.block_manager.get_prefix_cached_blocks(Sequence([7] * 257)), [1])
         self.check_blocks(s)
 
     def test_decode_can_complete_a_shared_prefix(self):
@@ -407,31 +455,54 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.postprocess(batch, [1], [0])
         self.assertEqual(bm.pending_block_ids, {0})
-        self.assertEqual(bm.get_cached_blocks(probe, include_pending=True), [0])
-        self.assertEqual(bm.get_cached_blocks(probe), [])
+        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0])
+        with self.assertRaises(RuntimeError):
+            s.schedule()
         s.postprocess(batch, [], [])
         self.assertFalse(bm.pending_block_ids)
-        self.assertEqual(bm.get_cached_blocks(probe), [0])
+        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0])
         self.assertEqual(self.step(s), ([1], [0]))
 
     def test_adaptive_limit_shrinks_without_evicting_running_work(self):
         s = scheduler(blocks=5, size=4, limit=8, adaptive_batching=True)
-        initial = s.batch_limit
+        initial = s.batched_seqs_limit
         seqs = [submit(s, 1, outputs=3) for _ in range(10)]
         self.step(s)
-        self.assertGreater(s.batch_limit, initial)
+        self.assertGreater(s.batched_seqs_limit, initial)
         active = len(s.running)
         self.step(s)
-        self.assertLess(s.batch_limit, active)
+        self.assertLess(s.batched_seqs_limit, active)
         self.assertEqual(len(s.running), active)
         self.assertEqual(s.preemptions, 0)
         self.step(s)
-        low = s.batch_limit
+        low = s.batched_seqs_limit
         self.step(s)
-        self.assertGreater(s.batch_limit, low)
+        self.assertGreater(s.batched_seqs_limit, low)
         self.drain(s, seqs)
         s.reset_stats()
-        self.assertEqual(s.batch_limit, initial)
+        self.assertEqual(s.batched_seqs_limit, initial)
+
+    def test_preemption_reduces_next_limit_once_even_after_blocks_are_freed(self):
+        s = scheduler(blocks=2, size=4, limit=8, adaptive_batching=True)
+        submit(s, 4, outputs=2, token=2)
+        replay = submit(s, 1, outputs=2, token=3)
+        self.assertEqual(self.step(s), ([4, 1], [0, 1]))
+        self.assertEqual(s.batched_seqs_limit, 5)
+
+        # A full cache halves the limit. The first decode preempts the tail and finishes.
+        self.assertEqual(self.step(s), ([1], [0]))
+        self.assertEqual(s.batched_seqs_limit, 2)
+        self.assertEqual(list(s.waiting), [replay])
+        self.assertFalse(s.block_manager.used_block_ids)
+
+        # Only the previous preemption can shrink the limit with an empty cache.
+        self.assertEqual(self.step(s), ([2], [0]))
+        self.assertEqual(s.batched_seqs_limit, 1)
+        self.assertEqual(s.cache_stats["requests"], 2)
+        submit(s, 1)
+        self.step(s)
+        self.assertEqual(s.batched_seqs_limit, 2)
+        self.assertEqual(s.preemptions, 1)
 
     def test_dynamic_prefill_budget_falls_with_decode_pressure(self):
         for decodes, expected in [(0, 8), (4, 2), (7, 1), (8, 0)]:
@@ -512,4 +583,4 @@ class SchedulerTests(unittest.TestCase):
                               adaptive_batching=adaptive, dynamic_chunked_prefill=dynamic)
                 seqs = [submit(s, n, outputs=out) for n, out in [(1, 8), (4, 8), (10, 3), (5, 4)]]
                 self.drain(s, seqs)
-                self.assertTrue(1 <= s.batch_limit <= limit)
+                self.assertTrue(1 <= s.batched_seqs_limit <= limit)

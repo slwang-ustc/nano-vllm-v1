@@ -111,7 +111,8 @@ first matching rule. KV usage is the fraction of physical blocks in use.
 | Otherwise | Keep the current limit |
 
 A lower limit delays new admissions. Existing sequences keep their slots, so
-`running` can temporarily exceed `batch_limit`.
+the length of `running` can temporarily exceed `Scheduler.batched_seqs_limit`.
+Benchmark traces record this limit as `batch_limit`.
 
 ### Dynamic chunked prefill
 
