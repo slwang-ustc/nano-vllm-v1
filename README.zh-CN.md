@@ -38,7 +38,7 @@ Nano-vLLM-v1 是一个帮助开发者学习大语言模型推理原理的轻量�
 |---|---|---|
 | 请求调度 | 优先预填充，每步在[预填充和解码之间二选一](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/scheduler.py#L25-L73) | [优先解码](docs/zh-CN/scheduler.md)，同一步内可用剩余预算执行预填充 |
 | 负载控制 | 使用固定的并发上限和 token 预算 | 可在硬上限内动态调整请求准入数量和预填充预算 |
-| 前缀缓存 | [复用匹配的 KV 块](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/block_manager.py#L58-L92) | 支持[同批次内复用完整前缀块](docs/zh-CN/kv-cache.md)，分别统计同批复用和跨批命中 |
+| 前缀缓存 | [复用匹配的 KV 块](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/block_manager.py#L58-L92) | 支持[同批次内复用完整前缀块](docs/zh-CN/kv-cache.md)，最新副本被覆写后仍可复用旧副本，分别统计同批复用和跨批命中 |
 | 张量并行进程间消息 | 使用[固定 1 MiB 共享缓冲区](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/model_runner.py#L41-L48) | 通过[每个进程的独立管道](nanovllm/engine/ipc.py)传输本步 token 切片和块表 |
 | 性能测试 | [离线吞吐量测试](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/bench.py) | 支持离线和在线负载、CPU 模拟及[调度策略消融实验](docs/zh-CN/experiments.md) |
 

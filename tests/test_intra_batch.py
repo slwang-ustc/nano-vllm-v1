@@ -68,7 +68,7 @@ class IntraBatchTests(unittest.TestCase):
                     if step == 0:
                         self.assertEqual(seqs, requests[:cap])
                         shared = seqs[0].block_table[:2]
-                        self.assertCountEqual(bm.hash_to_block_id.values(), shared)
+                        self.assertEqual(bm.hash_to_block_ids, {bm.blocks[i].hash: {i: None} for i in shared})
                         self.assertEqual(bm.pending_block_ids, set(shared))
                         self.assertTrue(all(x.block_table[:2] == shared for x in seqs))
                         self.assertEqual([bm.blocks[b].ref_count for b in shared], [cap, cap])

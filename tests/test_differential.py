@@ -9,6 +9,16 @@ from tests.differential.state_checks import run_state_checks
 
 
 class DifferentialTests(unittest.TestCase):
+    def test_restored_prefix_after_original_scheduler_assertion(self):
+        # 357860a cannot complete this case. Reusing block 8 for a partial
+        # chunk must expose the older middle copy in block 5 on the next step.
+        config, requests = scheduler.static(2976)
+        classes = (scheduler.Scheduler, scheduler.Sequence, scheduler.SamplingParams)
+        steps = scheduler.trace(classes, config, requests, echo=False)
+        self.assertEqual(steps[3].rows[1], (5, 768, 256, (3, 5, 6, 7)))
+        self.assertEqual(steps[4].rows[1], (5, 1024, 1, (3, 5, 6, 7, 8)))
+        self.assertEqual(sum(row[2] for step in steps for row in step.rows), 2359)
+
     def test_trace_records_actual_preemption_victim(self):
         config = scheduler._config(2, 2, 512, chunked=True)
         requests = [scheduler.Request(0, 256, 3, token) for token in (7, 8)]
@@ -24,9 +34,25 @@ class DifferentialTests(unittest.TestCase):
             expected._replace(preempted=[1]),
         ):
             with self.subTest(actual=actual), patch.object(scheduler, "load_reference", return_value=None), \
-                    patch.object(scheduler, "trace", side_effect=[[expected], [actual]]):
+                    patch.object(scheduler, "trace", side_effect=[[expected], [actual], [expected]]):
                 with self.assertRaisesRegex(AssertionError, "--suite static --seed 5"):
                     scheduler.run_comparisons("static", [5])
+
+    def test_restored_copy_requires_the_entire_corrected_trace(self):
+        old = scheduler.Step(0, [(0, 256, 513, (0, 3, 2, 1))], [0], [])
+        restored = old._replace(rows=[(0, 768, 1, (0, 1, 2, 3))])
+        tail = scheduler.Step(1, [(0, 769, 1, (0, 1, 2, 3))], [0], [])
+        expected = [restored, tail]
+        for result in (expected, [old, tail], [restored, tail._replace(preempted=[1])], [restored]):
+            with self.subTest(result=result), patch.object(
+                scheduler, "trace", side_effect=[[old, tail], result, expected]
+            ) as trace:
+                if result == expected:
+                    self.assertEqual(scheduler.compare(None, "static", 421), "restored_copy")
+                else:
+                    with self.assertRaises(AssertionError):
+                        scheduler.compare(None, "static", 421)
+                self.assertTrue(trace.call_args.kwargs["restore_copies"])
 
     def test_previously_completed_request_cannot_be_rejected(self):
         with patch.object(scheduler, "trace", side_effect=[[], ValueError("KV cache")]):
@@ -68,8 +94,10 @@ class DifferentialTests(unittest.TestCase):
         with patch.object(scheduler, "trace", return_value=[]) as trace, \
                 patch.object(scheduler, "load_reference", return_value=None):
             self.assertEqual(scheduler.run_comparisons("replay", [0]), {"rejected_config": 1, "exact": 1})
-        old, new = trace.call_args_list
+        old, new, restored = trace.call_args_list
         self.assertEqual(old.args[1:], new.args[1:])
+        self.assertEqual(restored.args, old.args)
+        self.assertTrue(restored.kwargs["restore_copies"])
         adjusted = new.args[1]
         self.assertEqual(new.args[2], requests)
         self.assertEqual(adjusted.max_model_len, max(r.length + r.outputs for r in requests))

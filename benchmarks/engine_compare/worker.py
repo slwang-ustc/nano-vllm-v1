@@ -131,7 +131,13 @@ def reset(engine, max_seqs, kv_blocks):
     check_idle(engine)
     scheduler = engine.scheduler
     blocks = scheduler.block_manager
-    if (len(blocks.blocks) != kv_blocks or blocks.hash_to_block_id
+    # Original Nano-vLLM and older V1 versions index a single block per hash.
+    prefix_index = getattr(blocks, "hash_to_block_ids", None)
+    if prefix_index is None:
+        prefix_index = getattr(blocks, "hash_to_block_id", None)
+    if prefix_index != {}:
+        raise RuntimeError("Scheduler reset did not initialize an empty prefix cache index")
+    if (len(blocks.blocks) != kv_blocks
             or scheduler.max_num_seqs != max_seqs
             or scheduler.max_num_batched_tokens != config.max_num_batched_tokens
             or blocks.block_size != config.kvcache_block_size):

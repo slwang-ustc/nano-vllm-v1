@@ -53,8 +53,14 @@ def _check_ownership(scheduler: Scheduler):
     assert set(bm.free_block_ids) == set(range(len(bm.blocks))) - refs.keys(), "incorrect free list"
     for i, block in enumerate(bm.blocks):
         assert block.ref_count == refs[i], f"block {i} has incorrect reference count"
-    for key, i in bm.hash_to_block_id.items():
-        assert key >= 0 and bm.blocks[i].hash == key, f"stale prefix index for block {i}"
+    indexed = bm.hash_to_block_ids
+    assert all(indexed.values()), "empty prefix index entry"
+    for key, ids in indexed.items():
+        for i in ids:
+            assert key >= 0 and bm.blocks[i].hash == key, f"stale prefix index for block {i}"
+    for block in bm.blocks:
+        if block.hash != -1:
+            assert block.block_id in indexed.get(block.hash, ()), f"lost copy of block {block.block_id}"
 
 
 def _check_batch(scheduler: Scheduler, batch: list[Sequence], memory: dict[int, list[int]]) -> tuple[int, int]:

@@ -10,7 +10,7 @@ from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.sampling_params import SamplingParams
 
-from .reference import load_reference
+from .reference import RestoringIndex, load_reference
 
 
 class Request(NamedTuple):
@@ -101,9 +101,11 @@ def expected_completion(prompt, outputs, model_len, capacity):
     return count, "kv_capacity"
 
 
-def trace(classes, config, requests, *, echo, observed=None):
+def trace(classes, config, requests, *, echo, observed=None, restore_copies=False):
     scheduler, sequence, sampling = classes
     engine = scheduler(config)
+    if restore_copies:
+        engine.block_manager.hash_to_block_id = RestoringIndex(engine.block_manager)
     capacity = config.kvcache_block_size * config.num_kvcache_blocks
     indices = {} if observed is None else observed
     victims, steps = [], []
@@ -202,6 +204,14 @@ def compare(reference, suite, seed, *, counts=None):
         assert row[:3] == (1, 512, 258)
         expected[3].rows[0] = (1, 768, 2, row[3])
         result = "partial_block_fix"
+    else:
+        # Replay even if the current trace matched the unmodified reference:
+        # silently losing the same copy as the old scheduler must also fail.
+        with redirect_stdout(None):
+            restored = trace(reference, cfg, requests, echo=echo, restore_copies=True)
+        if restored != expected:
+            expected = restored
+            result = "restored_copy"
     for i, (old, new) in enumerate(zip(expected, actual)):
         assert old == new, f"step {i + 1} differs\nexpected {old}\nactual   {new}"
     assert len(expected) == len(actual), f"expected {len(expected)} steps, received {len(actual)}"

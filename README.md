@@ -42,7 +42,7 @@ Both engines support chunked prefill and prefix caching. This comparison uses
 |---|---|---|
 | Scheduling | Prefill takes priority. Each step runs [prefill or decode](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/scheduler.py#L25-L73). | [Decode runs first](docs/en/scheduler.md). Prefill can use the remaining budget in the same step. |
 | Load control | Fixed sequence and token limits | Optional adaptive admission and dynamic prefill budgets within those limits |
-| Prefix caching | [Reuses matching KV blocks](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/block_manager.py#L58-L92) | [Shares full prefix blocks within a batch](docs/en/kv-cache.md) and tracks same-step and earlier-step reuse separately |
+| Prefix caching | [Reuses matching KV blocks](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/block_manager.py#L58-L92) | [Shares full prefix blocks within a batch](docs/en/kv-cache.md), falls back to older copies after eviction, and tracks same-step and earlier-step reuse separately |
 | Tensor-parallel worker messages | [Fixed 1 MiB shared buffer](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/model_runner.py#L41-L48) | [Per-worker pipes](nanovllm/engine/ipc.py) carry the current token slice and block table |
 | Benchmarking | [Offline throughput test](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/bench.py) | Offline and serving workloads, CPU simulation and [paired policy comparisons](docs/en/experiments.md) |
 

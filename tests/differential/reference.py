@@ -10,6 +10,35 @@ BASE = "357860a688f1a9ed4b36881b5fc86144be703468"
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class RestoringIndex(dict):
+    """Replay the original single-ID index with one change at eviction.
+
+    Look for surviving copies by scanning physical blocks in write order.
+    This oracle never consults the production multi-copy index.
+    """
+
+    def __init__(self, manager):
+        super().__init__()
+        self.blocks = manager.blocks
+        self.block_size = manager.block_size
+        self.writes = {}
+
+    def __setitem__(self, key, block_id):
+        super().__setitem__(key, block_id)
+        self.writes.pop(block_id, None)
+        self.writes[block_id] = None
+
+    def pop(self, key, default=None):
+        block_id = super().pop(key, default)
+        # 357860a calls pop only when recycling the indexed copy, before reset.
+        for i in reversed(self.writes):
+            block = self.blocks[i]
+            if i != block_id and block.hash == key and len(block.token_ids) == self.block_size:
+                super().__setitem__(key, i)
+                break
+        return block_id
+
+
 def source(module: str) -> str:
     path = module.replace(".", "/") + ".py"
     try:

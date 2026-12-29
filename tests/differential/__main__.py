@@ -7,8 +7,8 @@ from .scheduler import REPLAY_CASES, run_comparisons
 from .state_checks import run_state_checks
 
 
-# Fast push/PR coverage and the original audit sizes. Always exercise the
-# partial-block exception even when running just the short static sweep.
+# Fast push/PR coverage and the original audit sizes.
+EXTRA_SEEDS = {"static": (7944, 421), "staggered": (75,), "replay": (114,)}
 SIZES = {
     "static": (128, 10_000),
     "staggered": (64, 20_000),
@@ -44,8 +44,8 @@ def main(argv=None):
             seeds = range(count)
             if args.seed is not None:
                 seeds = range(args.seed, args.seed + 1)
-            elif name == "static" and not args.full:
-                seeds = [*seeds, 7944]
+            elif not args.full and name in EXTRA_SEEDS:
+                seeds = [*seeds, *EXTRA_SEEDS[name]]
             count = len(seeds)
             result = run_state_checks(seeds) if name == "state" else run_comparisons(name, seeds)
         # Config rejections are additional checks. Every case still produces a trace.

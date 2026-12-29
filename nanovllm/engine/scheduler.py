@@ -191,10 +191,10 @@ class Scheduler:
         self.running.clear()
         self.waiting.clear()
         self._inflight = ()
-        bm.hash_to_block_id.clear()
-        for block_id in bm.pending_block_ids:
-            bm.blocks[block_id].hash = -1
-            bm.blocks[block_id].token_ids = []
+        bm.hash_to_block_ids.clear()
+        for block in bm.blocks:
+            block.hash = -1
+            block.token_ids = []
         bm.pending_block_ids.clear()
 
     def _get_finish_reason(self, seq: Sequence) -> str | None:

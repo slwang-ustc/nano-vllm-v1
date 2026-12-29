@@ -19,7 +19,7 @@ class EngineRecoveryTests(unittest.TestCase):
         bm = engine.scheduler.block_manager
         self.assertTrue(engine.is_finished())
         self.assertFalse(bm.used_block_ids)
-        self.assertFalse(bm.hash_to_block_id)
+        self.assertFalse(bm.hash_to_block_ids)
         self.assertFalse(bm.pending_block_ids)
         self.assertCountEqual(bm.free_block_ids, range(len(bm.blocks)))
         self.assertTrue(all(b.ref_count == 0 and b.hash == -1 and not b.token_ids for b in bm.blocks))
@@ -34,7 +34,7 @@ class EngineRecoveryTests(unittest.TestCase):
         bm = engine.scheduler.block_manager
         probe = Sequence([1] * 513)
         self.assertEqual(bm.pending_block_ids, {0, 1})
-        self.assertCountEqual(bm.hash_to_block_id.values(), [0, 1])
+        self.assertEqual(bm.hash_to_block_ids, {bm.blocks[i].hash: {i: None} for i in (0, 1)})
         self.assertEqual(bm.get_prefix_cached_blocks(probe), [0, 1])
         with self.assertRaises(RuntimeError):
             engine.scheduler.schedule()
@@ -51,6 +51,37 @@ class EngineRecoveryTests(unittest.TestCase):
         self.assertEqual(stats["kv_blocks_used"], 0)
         self.assertEqual(len(engine.drain_request_metrics()), 2)
         engine.reset_scheduler()
+
+    def test_retry_preserves_warm_and_pending_copies_until_shutdown(self):
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                engine = self.engine(num_kvcache_blocks=4)
+                one = SamplingParams(max_tokens=1)
+                prefix = [1] * 512
+                engine.generate([prefix], one, False)
+                engine.reset_metrics()
+
+                # Block 0 stays shared. The writer recomputes the last full
+                # block for logits, and the reader uses its new copy (2).
+                writer = engine.add_request(prefix, one)
+                reader = engine.add_request(prefix + [7], one)
+                engine.model_runner.advance = Mock(side_effect=[RuntimeError("temporary"), None])
+                with self.assertRaisesRegex(RuntimeError, "temporary"):
+                    engine.step()
+                bm = engine.scheduler.block_manager
+                expected = {bm.blocks[0].hash: {0: None}, bm.blocks[1].hash: {1: None, 2: None}}
+                self.assertEqual(bm.hash_to_block_ids, expected)
+                self.assertEqual(bm.pending_block_ids, {2})
+                self.assertEqual([s.block_table for s in engine.scheduler.running], [[0, 2], [0, 2, 3]])
+                if retry:
+                    self.assertEqual(engine.step()[0], [(writer, [1]), (reader, [1])])
+                    self.assertFalse(bm.pending_block_ids)
+                    self.assertEqual(bm.hash_to_block_ids, expected)
+                    self.assertEqual(bm.get_prefix_cached_blocks(Sequence(prefix + [8])), [0, 2])
+                    stats = engine.get_metrics()["cache"]
+                    self.assertEqual((stats["inter_batch_tokens"], stats["intra_batch_tokens"]), (512, 256))
+                engine.exit()
+                self.assert_cold_batch_discarded(engine)
 
     def test_retry_finishes_at_capacity_once_and_unblocks_waiter(self):
         engine = self.engine(num_kvcache_blocks=1)
@@ -78,11 +109,11 @@ class EngineRecoveryTests(unittest.TestCase):
         bm = engine.scheduler.block_manager
         probe = Sequence([2] * 300)
         self.assertEqual(bm.pending_block_ids, {0})
-        self.assertEqual(list(bm.hash_to_block_id.values()), [0])
+        self.assertEqual(bm.hash_to_block_ids, {bm.blocks[0].hash: {0: None}})
         self.assertEqual(bm.get_prefix_cached_blocks(probe), [0])
         self.assertEqual(engine.step(), ([], 0))
         self.assertFalse(bm.pending_block_ids)
-        self.assertEqual(len(bm.hash_to_block_id), 1)
+        self.assertEqual(len(bm.hash_to_block_ids), 1)
         self.assertEqual(bm.get_prefix_cached_blocks(probe), [0])
         engine.step()
         stats = engine.get_metrics()
@@ -131,7 +162,7 @@ class EngineRecoveryTests(unittest.TestCase):
             allocate(*args, **kwargs)
             # The writer is still in waiting, before schedule() records the batch.
             self.assertEqual(bm.pending_block_ids, {0, 1})
-            self.assertCountEqual(bm.hash_to_block_id.values(), [0, 1])
+            self.assertEqual(bm.hash_to_block_ids, {bm.blocks[i].hash: {i: None} for i in (0, 1)})
             raise RuntimeError("interrupted admission")
 
         with patch.object(bm, "allocate", side_effect=fail_after_reservation):

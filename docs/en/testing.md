@@ -54,9 +54,9 @@ branch under **Actions → CPU tests → Run workflow** on GitHub.
 
 | Suite | Quick | Full | Coverage |
 |---|---:|---:|---|
-| `static` | 129 | 10,000 | Simultaneous arrivals, shared prefixes, prefill budgets and KV pressure |
-| `staggered` | 64 | 20,000 | Staggered arrivals, decode completing a prefix and unchunked admission |
-| `replay` | 64 | 1,875 | Recomputing preempted requests near block boundaries |
+| `static` | 130 | 10,000 | Simultaneous arrivals, shared prefixes, prefill budgets and KV pressure |
+| `staggered` | 65 | 20,000 | Staggered arrivals, decode completing a prefix and unchunked admission |
+| `replay` | 65 | 1,875 | Recomputing preempted requests near block boundaries |
 | `state` | 64 | 12,000 | KV history, write conflicts, reference counts, release and budgets across the four policies |
 | `runner` | 12 | 800 | Identical scheduled rows before and after serialization, including positions, slots, block tables and sampled rows |
 
@@ -86,6 +86,7 @@ sequence limit and longest input plus output as their budget and context limit.
 python -m tests.differential --full
 python -m tests.differential --suite static --seed 552
 python -m tests.differential --suite static --seed 7944
+python -m tests.differential --suite staggered --seed 75
 python -m tests.differential --suite state --seed 3
 python -m tests.differential --suite runner --full
 ```
@@ -109,3 +110,12 @@ index with a block containing just one token. With the fix, the first row in ste
 reuses 768 tokens and computes only 2. The comparison corrects just that row in the
 reference trace and checks every other field. Explain any intentional change and
 add a minimal regression test before adjusting expectations.
+
+The quick run also covers [fallback to an older copy](kv-cache.md#which-copy-does-a-lookup-return)
+with `static` 421, `staggered` 75 and `replay` 114. For completed reference traces
+other than 7944, a second replay of `357860a` changes only eviction. When the indexed
+copy is overwritten, the [test index](../../tests/differential/reference.py) scans
+physical blocks in reverse registration order for a surviving full copy.
+If that changes the trace, the result is `restored_copy`. Every step must match
+the second replay, including block IDs, sampled rows and preemptions.
+For example, at tick 10 of `staggered` 75, request 5 reuses 512 tokens and computes 2.

@@ -142,17 +142,37 @@ class CompareWorkerTests(unittest.TestCase):
 
     def test_scheduler_reset_preserves_physical_capacity(self):
         self.trial(request(259, 1))
-        self.assertTrue(self.engine.scheduler.block_manager.hash_to_block_id)
+        self.assertTrue(self.engine.scheduler.block_manager.hash_to_block_ids)
         reset(self.engine, 4, 12)
         self.assertEqual(self.engine.model_runner.config.num_kvcache_blocks, 16)
         self.assertEqual(self.engine.scheduler.max_num_seqs, 4)
-        self.assertFalse(self.engine.scheduler.block_manager.hash_to_block_id)
+        self.assertFalse(self.engine.scheduler.block_manager.hash_to_block_ids)
         self.assertEqual(self.engine.get_metrics()["accepted_requests"], 0)
         with self.assertRaises(ValueError):
             reset(self.engine, 4, 17)
         self.engine.add_request([1], SamplingParams(max_tokens=1))
         with self.assertRaises(RuntimeError):
             reset(self.engine, 4, 12)
+
+    def test_reset_checks_original_and_v1_prefix_indexes(self):
+        # The original engine rebuilds the scheduler directly, without reset_scheduler().
+        class Scheduler:
+            def __init__(self, config):
+                self.max_num_seqs = config.max_num_seqs
+                self.max_num_batched_tokens = config.max_num_batched_tokens
+                slots = range(config.num_kvcache_blocks)
+                self.block_manager = SimpleNamespace(
+                    blocks=slots, free_block_ids=slots, used_block_ids=set(),
+                    block_size=config.kvcache_block_size, **index,
+                )
+
+        index = {"hash_to_block_id": {}}
+        runner = self.engine.model_runner
+        engine = SimpleNamespace(model_runner=runner, scheduler=Scheduler(runner.config), is_finished=lambda: True)
+        reset(engine, 2, 8)
+        for index in ({}, {"hash_to_block_id": {7: 0}}, {"hash_to_block_ids": {7: {0: None, 1: None}}}):
+            with self.subTest(index=index), self.assertRaisesRegex(RuntimeError, "prefix cache index"):
+                reset(engine, 2, 8)
 
     def test_reject_foreign_submodule(self):
         repo = Path(__file__).resolve().parents[1]

@@ -26,12 +26,13 @@ class Qwen3CPUTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         cases = json.loads(result.stdout)
-        self.assertEqual(len(cases), 8)
-        self.assertEqual(sum(row["samples"] for row in cases.values()), 92)
+        self.assertEqual(len(cases), 9)
+        self.assertEqual(sum(row["samples"] for row in cases.values()), 96)
         self.assertEqual(cases["same"]["shared"], 1024)
         self.assertEqual(cases["chain"]["shared"], 768)
         self.assertEqual(cases["partial"]["unsampled"], 2)
         self.assertEqual(cases["pressure"]["work"], 770)
+        self.assertEqual(cases["restored_copy"]["work"], 768 + 256 + 1 + 1)
 
 
 def _store_kv(key, value, k_cache, v_cache, slots):
@@ -168,6 +169,9 @@ def _cpu_worker():
     reference = copy.deepcopy(runner.model)  # Never attach a cache to this copy.
 
     prefix = list(range(512))
+    # Decode overwrites the second prompt's copy of the middle block.
+    # The last request must reuse the original three blocks and compute one token.
+    restored = [(list(range(768)), 2), (prefix, 1), (list(range(769)), 1)]
     common = [(prefix + [600 + i], 3) for i in range(3)]
     chain = [(prefix[:256] + [690], 2), (prefix + [691], 2), (prefix + [692], 2)]
     mixed = common + [(prefix[:n], 3) for n in (255, 256, 257)]
@@ -177,6 +181,7 @@ def _cpu_worker():
             "chain": _run_case(runner, reference, chain, 515, 5),
             "partial": _run_case(runner, reference, [(prefix[:300], 2)], 128, 2),
             "pressure": _run_case(runner, reference, [([2] * 256, 2), ([3] * 513, 1)], 1024, 3),
+            "restored_copy": _run_case(runner, reference, restored, 1024, 4, chunked=False),
         }
         for adaptive in (False, True):
             for dynamic in (False, True):

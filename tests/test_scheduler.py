@@ -1,8 +1,9 @@
 """Exercise the actual scheduler with deterministic CPU-only token results."""
 from collections import Counter
-from itertools import product
+from itertools import permutations, product
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
@@ -42,8 +43,11 @@ class SchedulerTests(unittest.TestCase):
             for i in seq.block_table[full:]:
                 self.assertEqual(bm.blocks[i].hash, -1)
         self.assertEqual(bm.pending_block_ids, pending)
-        for h, block_id in bm.hash_to_block_id.items():
-            self.assertEqual(bm.blocks[block_id].hash, h)
+        expected = {}
+        for block in bm.blocks:
+            if block.hash != -1:
+                expected.setdefault(block.hash, set()).add(block.block_id)
+        self.assertEqual({h: set(ids) for h, ids in bm.hash_to_block_ids.items()}, expected)
 
     def step(self, s, token=1):
         batch = s.schedule()
@@ -79,9 +83,9 @@ class SchedulerTests(unittest.TestCase):
         s = scheduler(budget=128, chunked_prefill=True)
         seq = submit(s, 300)
         self.assertEqual(self.step(s), ([128], []))
-        self.assertFalse(s.block_manager.hash_to_block_id)
+        self.assertFalse(s.block_manager.hash_to_block_ids)
         self.assertEqual(self.step(s), ([128], []))
-        self.assertEqual(len(s.block_manager.hash_to_block_id), 1)
+        self.assertEqual(len(s.block_manager.hash_to_block_ids), 1)
         self.assertEqual(seq.num_completion_tokens, 0)
         self.assertEqual(self.step(s), ([44], [0]))
         self.assertTrue(seq.is_finished)
@@ -90,9 +94,9 @@ class SchedulerTests(unittest.TestCase):
         s = scheduler()
         submit(s, 255, outputs=2)
         self.step(s)
-        self.assertFalse(s.block_manager.hash_to_block_id)
+        self.assertFalse(s.block_manager.hash_to_block_ids)
         self.step(s)
-        self.assertEqual(len(s.block_manager.hash_to_block_id), 1)
+        self.assertEqual(len(s.block_manager.hash_to_block_ids), 1)
 
     def test_mixed_prefill_decode_and_large_prompt(self):
         s = scheduler(budget=256, chunked_prefill=True)
@@ -360,7 +364,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(s.cache_stats["intra_batch_tokens"], 256)
         self.check_blocks(s)
 
-    def test_pending_copy_immediately_replaces_the_previous_mapping(self):
+    def test_pending_copy_is_preferred_without_losing_the_previous_copy(self):
         s = scheduler(blocks=3)
         bm = s.block_manager
         probe = Sequence([7] * 257)
@@ -375,6 +379,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(writer.block_table, [1])
         self.assertEqual(reader.block_table, [1, 2])
         self.assertEqual(bm.blocks[0].hash, bm.blocks[1].hash)
+        self.assertEqual(list(bm.hash_to_block_ids[bm.blocks[0].hash]), [0, 1])
         self.assertEqual(bm.pending_block_ids, {1})
         self.assertEqual(bm.get_prefix_cached_blocks(probe), [1])
         self.assertEqual(bm.blocks[1].ref_count, 2)
@@ -383,6 +388,100 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(bm.get_prefix_cached_blocks(probe), [1])
         self.assertEqual(bm.blocks[1].ref_count, 0)
         self.check_blocks(s)
+
+    def test_decode_recycles_latest_middle_copy_and_restores_full_prefix(self):
+        for size in (4, 256):
+            with self.subTest(size=size):
+                s = scheduler(size=size, blocks=4)
+                bm = s.block_manager
+                a, b, c = ([token] * size for token in (1, 2, 3))
+                long = Sequence(a + b + c, SamplingParams(max_tokens=2))
+                short = Sequence(a + b, SamplingParams(max_tokens=1))
+                query = Sequence(a + b + c + [5], SamplingParams(max_tokens=1), block_size=size)
+                s.add([long, short])
+                self.assertEqual(self.step(s), ([3 * size, size], [0, 1]))
+                self.assertEqual(bm.get_prefix_cached_blocks(query), [0, 3, 2])
+                self.assertEqual(list(bm.free_block_ids), [3])
+
+                # The long request's decode overwrites the newer copy of B.
+                self.assertEqual(self.step(s), ([1], [0]))
+                self.assertEqual(bm.get_prefix_cached_blocks(query), [0, 1, 2])
+                changed = Sequence(a + [4] * size + c + [5], block_size=size)
+                self.assertEqual(bm.get_prefix_cached_blocks(changed), [0])
+                s.add(query)
+                self.assertEqual(self.step(s), ([1], [0]))
+                self.assertEqual(query.cached_prompt_tokens, 3 * size)
+                self.assertEqual(query.intra_batch_tokens, 0)
+
+    def test_three_copies_survive_release_and_recycle_in_any_order(self):
+        for order in permutations(range(3)):
+            with self.subTest(order=order):
+                s = scheduler(size=4, blocks=5)
+                bm = s.block_manager
+                # Three decodes complete identical blocks. Vary their finish order.
+                copies = [submit(s, 3, outputs=2 + order.index(i)) for i in range(3)]
+                self.step(s, token=7)
+                self.drain(s, copies)
+                probe = Sequence([7] * 5, block_size=4)
+                key = bm.blocks[0].hash
+                self.assertEqual(tuple(i for i in bm.free_block_ids if i < 3), order)
+                self.assertEqual(list(bm.hash_to_block_ids[key]), [0, 1, 2])
+                remaining = [0, 1, 2]
+                for i in list(bm.free_block_ids):
+                    submit(s, 1, token=8)
+                    self.step(s)
+                    if i in remaining:
+                        remaining.remove(i)
+                    self.assertEqual(list(bm.hash_to_block_ids.get(key, {})), remaining)
+                    self.assertEqual(bm.get_prefix_cached_blocks(probe), remaining[-1:])
+                self.assertFalse(bm.hash_to_block_ids)
+
+    def test_rewriting_same_prefix_updates_registration_order(self):
+        s = scheduler(size=4, blocks=2)
+        bm = s.block_manager
+        submit(s, 4)
+        submit(s, 4)
+        self.step(s)
+        submit(s, 4)
+        self.step(s)
+        self.assertEqual(list(bm.hash_to_block_ids[bm.blocks[0].hash]), [1, 0])
+        self.assertEqual(bm.get_prefix_cached_blocks(Sequence([7] * 5, block_size=4)), [0])
+
+    def test_chunk_completion_registers_newer_copy_for_same_step_reader(self):
+        s = scheduler(size=4, blocks=3, budget=6, limit=2, chunked_prefill=True)
+        submit(s, 4)
+        submit(s, 4)
+        self.assertEqual(self.step(s), ([4, 2], [0]))
+        reader = submit(s, 5)
+        self.assertEqual(self.step(s), ([2, 1], [0, 1]))
+        bm = s.block_manager
+        self.assertEqual(list(bm.hash_to_block_ids[bm.blocks[0].hash]), [0, 1])
+        self.assertEqual(reader.intra_batch_tokens, 4)
+
+    def test_lookup_checks_tokens_of_each_candidate(self):
+        s = scheduler(size=4, blocks=3)
+        bm = s.block_manager
+        with patch.object(bm, "compute_hash", return_value=42):
+            submit(s, 4, token=1)
+            submit(s, 4, token=2)
+            self.step(s)
+            for token, expected in ((1, [0]), (2, [1]), (3, [])):
+                probe = Sequence([token] * 5, block_size=4)
+                self.assertEqual(bm.get_prefix_cached_blocks(probe), expected)
+
+    def test_latest_idle_copy_takes_precedence_over_an_older_live_copy(self):
+        s = scheduler(size=4, blocks=3)
+        submit(s, 4, outputs=3)
+        submit(s, 4)
+        self.step(s)
+        reader = submit(s, 5)
+        bm = s.block_manager
+        self.assertEqual([bm.blocks[i].ref_count for i in (0, 1)], [1, 0])
+        self.assertEqual(bm.get_prefix_cached_blocks(reader), [1])
+        self.assertEqual(self.step(s), ([1], [0]))
+        self.assertEqual(list(s.waiting), [reader])
+        self.assertEqual(self.step(s), ([1], [0]))
+        self.assertEqual(self.step(s), ([1], [0]))
 
     def test_recycling_a_duplicate_preserves_the_other_copy(self):
         # Exact-length prompts must each compute their last block for logits.

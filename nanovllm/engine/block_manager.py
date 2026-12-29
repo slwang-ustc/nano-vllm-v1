@@ -22,7 +22,8 @@ class BlockManager:
             raise ValueError("KV cache block count and size must be positive")
         self.block_size = block_size
         self.blocks = [Block(i) for i in range(num_blocks)]
-        self.hash_to_block_id: dict[int, int] = {}
+        # Each inner dict is an ordered set of physical copies, oldest first.
+        self.hash_to_block_ids: dict[int, dict[int, None]] = {}
         self.pending_block_ids: set[int] = set()
         self.free_block_ids: deque[int] = deque(range(num_blocks))
         self.used_block_ids: set[int] = set()
@@ -48,8 +49,11 @@ class BlockManager:
         for i in range((len(seq) - 1) // self.block_size):
             tokens = seq.block(i)
             h = self.compute_hash(tokens, h)
-            block_id = self.hash_to_block_id.get(h)
-            if block_id is None or self.blocks[block_id].token_ids != tokens:
+            block_ids = self.hash_to_block_ids.get(h)
+            if not block_ids:
+                break
+            block_id = next((bid for bid in reversed(block_ids) if self.blocks[bid].token_ids == tokens), None)
+            if block_id is None:
                 break
             prefix_cached_blocks.append(block_id)
         return prefix_cached_blocks
@@ -88,9 +92,11 @@ class BlockManager:
             block_id = self.free_block_ids.popleft()
             block = self.blocks[block_id]
             assert block.ref_count == 0
-            # A later producer may have replaced the mapping for this hash.
-            if self.hash_to_block_id.get(block.hash) == block_id:
-                del self.hash_to_block_id[block.hash]
+            if block.hash != -1:
+                block_ids = self.hash_to_block_ids[block.hash]
+                del block_ids[block_id]
+                if not block_ids:
+                    del self.hash_to_block_ids[block.hash]
             block.hash = -1
             block.token_ids = []
             block.ref_count = 1
@@ -108,7 +114,7 @@ class BlockManager:
             block.token_ids = seq.block(i)
             block.hash = self.compute_hash(block.token_ids, previous)
             self.pending_block_ids.add(block_id)
-            self.hash_to_block_id[block.hash] = block_id
+            self.hash_to_block_ids.setdefault(block.hash, {})[block_id] = None
 
     def deallocate(self, seq: Sequence):
         for block_id in reversed(seq.block_table):

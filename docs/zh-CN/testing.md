@@ -48,9 +48,9 @@ python -B -m unittest tests.test_engine_compare tests.test_compare_worker tests.
 
 | 测试组 | 快速 | 完整 | 检查内容 |
 |---|---:|---:|---|
-| `static` | 129 | 10,000 | 同时到达的请求、共享前缀、预填充预算和 KV 压力 |
-| `staggered` | 64 | 20,000 | 分时到达、解码补满前缀、非分块准入 |
-| `replay` | 64 | 1,875 | 抢占后的重算时机及块边界 |
+| `static` | 130 | 10,000 | 同时到达的请求、共享前缀、预填充预算和 KV 压力 |
+| `staggered` | 65 | 20,000 | 分时到达、解码补满前缀、非分块准入 |
+| `replay` | 65 | 1,875 | 抢占后的重算时机及块边界 |
 | `state` | 64 | 12,000 | 四种策略下的 KV 读取历史、写入冲突、引用计数、释放及预算 |
 | `runner` | 12 | 800 | 相同调度结果经序列化往返后，输入、位置、槽位、块表与采样行是否一致 |
 
@@ -74,6 +74,7 @@ python -B -m unittest tests.test_engine_compare tests.test_compare_worker tests.
 python -m tests.differential --full
 python -m tests.differential --suite static --seed 552
 python -m tests.differential --suite static --seed 7944
+python -m tests.differential --suite staggered --seed 75
 python -m tests.differential --suite state --seed 3
 python -m tests.differential --suite runner --full
 ```
@@ -91,3 +92,10 @@ python -m tests.differential --suite runner --full
 快速测试固定包含种子 7944。原版用一个只写入 1 个 token 的块覆盖了完整前缀的索引。
 修复后，第 4 步第一条请求可复用 768 个 token，只需计算 2 个。工具只修正原版轨迹中的
 这一行，其他字段仍逐一核对。若修改了预期行为，应先解释差异并补充最小回归用例。
+
+快速测试还用 `static` 421、`staggered` 75 和 `replay` 114 覆盖[旧副本回退](kv-cache.md#同一前缀有多个副本时如何选择)。
+除 `static` 7944 外，对于原版能完成的轨迹，工具再次回放 `357860a`，只改变回收逻辑。
+当索引指向的副本被覆写时，[测试索引](../../tests/differential/reference.py)按登记顺序从新到旧扫描
+物理块，查找仍然有效的完整副本。若这使轨迹发生变化，结果记为 `restored_copy`。
+新版每一步都须与第二次回放一致，包括物理块号、采样行和抢占对象。
+例如 `staggered` 75 在 tick 10 时，请求 5 命中 512 个 token，只需计算 2 个。

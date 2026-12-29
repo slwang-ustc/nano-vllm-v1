@@ -68,10 +68,11 @@ once the second half is scheduled to finish the block.
 1. **Look up.** Enqueueing checks prompt length and total capacity.
    The [block manager](../../nanovllm/engine/block_manager.py)
    hashes each complete block's token IDs together with the previous block's
-   hash. At [admission](scheduler.md#waiting-and-preemption) it looks up each
-   hash in a single index, `hash_to_block_id`, verifies the token IDs and stops
-   at the first miss. The scheduler keeps the matching physical block IDs
-   in `prefix_cached_blocks` for this admission attempt only.
+   hash. At [admission](scheduler.md#waiting-and-preemption) it checks the
+   physical blocks listed under each hash in `hash_to_block_ids`, newest
+   registration first. It takes the first match on token IDs and stops the
+   prefix search if none match. The scheduler keeps the selected block IDs
+   in `prefix_cached_blocks` for this attempt only.
 2. **Check capacity.** `can_allocate(prefix_cached_blocks, num_new_tokens)`
    counts one free block per idle hit plus `ceil(num_new_tokens / B)` blocks
    for new writes. Active hits need no extra space. If the request must wait,
@@ -94,24 +95,29 @@ once the second half is scheduled to finish the block.
    `postprocess()` clears `pending_block_ids`. Later batches can now reuse
    these blocks. A sampled token enters KV on its next forward pass.
 6. **Release.** Completion or preemption drops references. A zero-reference
-   block returns to the free queue and keeps its cached content until reuse.
-   Overwriting a slot removes the old hash entry only if it still points to
-   that slot. Blocks in use by another sequence remain pinned.
+   block returns to the free queue with its KV and index entry intact.
+   Reassigning a block for new writes removes only its ID from the index.
+   The hash key disappears when its last copy is gone.
 
 This explains how `kv_usage` can reach zero while a later request still gets a
 prefix hit. On an idle engine, `llm.reset_metrics()` preserves cached prefixes.
 Use `llm.reset_scheduler()` to discard logical mappings and start with a cold
 cache while keeping the model and GPU allocations.
 
+### Which copy does a lookup return?
+
+Suppose the three full blocks of prefix `A B C` occupy physical blocks
+`[0, 1, 2]`. A second prompt contains exactly `A B`, so the engine
+recomputes `B` for logits in block 3. The index now
+lists `[1, 3]` for `B`. A lookup for `A B C` plus one token returns
+`[0, 3, 2]`. If block 3 is later overwritten, the same lookup returns
+`[0, 1, 2]` and still reuses the full prefix.
+
 ### Who can reuse a pending block?
 
-`get_prefix_cached_blocks(seq)` returns matching blocks as soon as they enter the
-index, including those in `pending_block_ids`. If a new copy replaces an
-older mapping, lookups immediately return the new block ID.
-
-Only rows in the same batch can use the pending KV. A lookup alone cannot
-confirm that the model has written it. The scheduler waits for the complete
-batch to finish before scheduling the next one.
+`get_prefix_cached_blocks(seq)` can select the newest copy even while its ID
+is in `pending_block_ids`. Only rows in the same batch can use the pending KV.
+The scheduler waits for the complete batch to finish before scheduling the next one.
 
 A [retry before dispatch](architecture.md#recovering-from-a-failed-step)
 keeps the original batch and its pending IDs. Shutting down the engine,
