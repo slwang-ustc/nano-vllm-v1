@@ -85,11 +85,15 @@ finally:
 | `cache.token_hit_rate`、`cache.request_hit_rate` | 复用的输入 token 数占原始输入 token 数的比例，以及至少命中一次的请求占已准入请求的比例。各请求仅在首次准入时计入。 |
 
 首次准入时，若命中的物理块号在 `pending_block_ids` 中，就计为同批复用，其余命中计为跨批复用。
-即使该批随后被取消，计数也会保留。原批次重试和抢占后重算均不会重复计数。
+即使该批随后被取消，计数也会保留。抢占后重算不会重复计数。
 `cache.cached_tokens` 包含两种来源的复用。每条请求明细也满足
 `cached_tokens = intra_batch_tokens + inter_batch_tokens`。
 可通过[三请求实验](kv-cache.md)区分本步共享与复用先前计算的 KV。
 两项计数均不含输出 token。
+
+执行器返回后、后处理开始前，引擎更新 `steps`、`scheduled_prefill_tokens` 和
+`scheduled_decode_tokens`。批次准备失败时，这三项不变。若[调度步在后续阶段失败](architecture.md#调度步失败后如何处理)，
+引擎会保留已更新的计数，并将未完成的请求计入取消数。
 
 设置 `enable_metrics=True` 可保留每个请求的明细，其中 `finish_reason` 记录[结束原因](scheduler.md#单条请求的-kv-容量)。
 定期调用 `drain_request_metrics()` 取走已完成请求的记录及其 token 间隔，避免明细持续占用内存。

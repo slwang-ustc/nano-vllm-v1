@@ -4,7 +4,6 @@ from unittest.mock import Mock, patch
 
 from nanovllm import LLM, SamplingParams
 from nanovllm.engine.ipc import BatchPreparationError
-from nanovllm.engine.sequence import Sequence
 
 
 class EngineRecoveryTests(unittest.TestCase):
@@ -12,145 +11,166 @@ class EngineRecoveryTests(unittest.TestCase):
         return LLM.simulated(clock=lambda: 0., advance=lambda dt: None, **settings)
 
     def shared_pair(self, engine):
-        return [engine.add_request([1] * 512 + [tail], SamplingParams(max_tokens=1))
-                for tail in (7, 8)]
+        for tail in (7, 8):
+            engine.add_request([1] * 512 + [tail], SamplingParams(max_tokens=1))
 
-    def assert_cold_batch_discarded(self, engine):
+    def assert_engine_failed(self, engine):
         bm = engine.scheduler.block_manager
+        self.assertIsNone(engine.model_runner)
         self.assertTrue(engine.is_finished())
+        self.assertFalse(engine.scheduler._inflight)
+        self.assertFalse(engine._metrics.pending)
         self.assertFalse(bm.used_block_ids)
         self.assertFalse(bm.hash_to_block_ids)
         self.assertFalse(bm.pending_block_ids)
         self.assertCountEqual(bm.free_block_ids, range(len(bm.blocks)))
         self.assertTrue(all(b.ref_count == 0 and b.hash == -1 and not b.token_ids for b in bm.blocks))
+        with self.assertRaisesRegex(RuntimeError, "must be recreated"):
+            engine.step()
+        with self.assertRaisesRegex(RuntimeError, "must be recreated"):
+            engine.add_request([2], SamplingParams())
+        with self.assertRaisesRegex(RuntimeError, "must be recreated"):
+            engine.generate([[2]], SamplingParams(), False)
+        with self.assertRaisesRegex(RuntimeError, "open, idle engine"):
+            engine.reset_scheduler()
 
-    def test_retry_keeps_one_batch_and_counts_it_once(self):
+    def test_simulation_failure_cancels_shared_batch(self):
         engine = self.engine(num_kvcache_blocks=4)
-        ids = self.shared_pair(engine)
-        engine.model_runner.advance = Mock(side_effect=[RuntimeError("before compute"), None])
+        self.shared_pair(engine)
+        engine.model_runner.advance = advance = Mock(side_effect=RuntimeError("before compute"))
         with self.assertRaisesRegex(RuntimeError, "before compute"):
             engine.step()
-        self.assertEqual(engine.get_metrics()["steps"], 0)
-        bm = engine.scheduler.block_manager
-        probe = Sequence([1] * 513)
-        self.assertEqual(bm.pending_block_ids, {0, 1})
-        self.assertEqual(bm.hash_to_block_ids, {bm.blocks[i].hash: {i: None} for i in (0, 1)})
-        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0, 1])
-        with self.assertRaises(RuntimeError):
-            engine.scheduler.schedule()
-        self.assertEqual(engine.get_metrics()["kv_blocks_used"], 4)
-        outputs, _ = engine.step()
-        self.assertFalse(bm.pending_block_ids)
-        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0, 1])
-        self.assertEqual([i for i, _ in outputs], ids)
-        self.assertTrue(engine.is_finished())
+        self.assert_engine_failed(engine)
+        advance.assert_called_once()
         stats = engine.get_metrics()
-        self.assertEqual((stats["steps"], stats["scheduled_prefill_tokens"]), (1, 514))
+        self.assertEqual((stats["steps"], stats["scheduled_prefill_tokens"]), (0, 0))
         self.assertEqual(stats["cache"]["intra_batch_tokens"], 512)
         self.assertEqual(stats["cache"]["requests"], 2)
-        self.assertEqual(stats["kv_blocks_used"], 0)
-        self.assertEqual(len(engine.drain_request_metrics()), 2)
-        engine.reset_scheduler()
+        self.assertEqual(stats["cancelled_requests"], 2)
+        self.assertEqual(engine.drain_request_metrics(), [])
 
-    def test_retry_preserves_warm_and_pending_copies_until_shutdown(self):
-        for retry in (False, True):
-            with self.subTest(retry=retry):
-                engine = self.engine(num_kvcache_blocks=4)
-                one = SamplingParams(max_tokens=1)
-                prefix = [1] * 512
-                engine.generate([prefix], one, False)
-                engine.reset_metrics()
+    def test_failure_discards_warm_and_pending_copies(self):
+        engine = self.engine(num_kvcache_blocks=4)
+        one = SamplingParams(max_tokens=1)
+        prefix = [1] * 512
+        engine.generate([prefix], one, False)
+        engine.reset_metrics()
+        engine.add_request(prefix, one)
+        engine.add_request(prefix + [7], one)
 
-                # Block 0 stays shared. The writer recomputes the last full
-                # block for logits, and the reader uses its new copy (2).
-                writer = engine.add_request(prefix, one)
-                reader = engine.add_request(prefix + [7], one)
-                engine.model_runner.advance = Mock(side_effect=[RuntimeError("temporary"), None])
-                with self.assertRaisesRegex(RuntimeError, "temporary"):
-                    engine.step()
-                bm = engine.scheduler.block_manager
-                expected = {bm.blocks[0].hash: {0: None}, bm.blocks[1].hash: {1: None, 2: None}}
-                self.assertEqual(bm.hash_to_block_ids, expected)
-                self.assertEqual(bm.pending_block_ids, {2})
-                self.assertEqual([s.block_table for s in engine.scheduler.running], [[0, 2], [0, 2, 3]])
-                if retry:
-                    self.assertEqual(engine.step()[0], [(writer, [1]), (reader, [1])])
-                    self.assertFalse(bm.pending_block_ids)
-                    self.assertEqual(bm.hash_to_block_ids, expected)
-                    self.assertEqual(bm.get_prefix_cached_blocks(Sequence(prefix + [8])), [0, 2])
-                    stats = engine.get_metrics()["cache"]
-                    self.assertEqual((stats["inter_batch_tokens"], stats["intra_batch_tokens"]), (512, 256))
-                engine.exit()
-                self.assert_cold_batch_discarded(engine)
+        def fail_before_compute(dt):
+            # The reader shares the writer's new copy (2) while the old copy (1) is idle.
+            bm = engine.scheduler.block_manager
+            self.assertEqual(bm.hash_to_block_ids[bm.blocks[1].hash], {1: None, 2: None})
+            self.assertEqual(bm.pending_block_ids, {2})
+            self.assertEqual([s.block_table for s in engine.scheduler.running], [[0, 2], [0, 2, 3]])
+            raise RuntimeError("before compute")
 
-    def test_retry_finishes_at_capacity_once_and_unblocks_waiter(self):
-        engine = self.engine(num_kvcache_blocks=1)
-        first = engine.add_request([2] * 256, SamplingParams(max_tokens=8))
-        second = engine.add_request([3], SamplingParams(max_tokens=1))
-        engine.model_runner.advance = Mock(side_effect=[RuntimeError("temporary"), None, None])
-        with self.assertRaisesRegex(RuntimeError, "temporary"):
+        engine.model_runner.advance = fail_before_compute
+        with self.assertRaisesRegex(RuntimeError, "before compute"):
             engine.step()
-        self.assertEqual(engine.get_metrics()["kv_capacity_requests"], 0)
-        self.assertEqual(engine.step(return_finish_reason=True), ([(first, [1], "kv_capacity")], 257))
-        self.assertEqual(engine.step(), ([(second, [1])], 2))
-        self.assertTrue(engine.is_finished())
-        stats = engine.get_metrics()
-        self.assertEqual(stats["kv_capacity_requests"], 1)
-        self.assertEqual(stats["kv_capacity_rate"], 0.5)
-        self.assertEqual(stats["kv_blocks_used"], 0)
+        self.assert_engine_failed(engine)
+        stats = engine.get_metrics()["cache"]
+        self.assertEqual((stats["inter_batch_tokens"], stats["intra_batch_tokens"]), (512, 256))
 
-    def test_retry_pure_chunk_after_an_earlier_chunk(self):
+    def test_failure_at_capacity_cancels_running_request_and_waiter(self):
+        engine = self.engine(num_kvcache_blocks=1)
+        engine.add_request([2] * 256, SamplingParams(max_tokens=8))
+        engine.add_request([3], SamplingParams(max_tokens=1))
+        engine.model_runner.advance = Mock(side_effect=RuntimeError("execution failed"))
+        with self.assertRaisesRegex(RuntimeError, "execution failed"):
+            engine.step(return_finish_reason=True)
+        self.assert_engine_failed(engine)
+        stats = engine.get_metrics()
+        self.assertEqual((stats["completed_requests"], stats["cancelled_requests"]), (0, 2))
+        self.assertEqual(stats["kv_capacity_requests"], 0)
+
+    def test_failed_prefill_chunk_preserves_earlier_work_only(self):
         engine = self.engine(chunked_prefill=True, max_num_batched_tokens=128, max_num_seqs=1)
         engine.add_request([2] * 300, SamplingParams(max_tokens=1))
-        engine.step()
-        engine.model_runner.advance = Mock(side_effect=[RuntimeError("temporary"), None, None])
-        with self.assertRaisesRegex(RuntimeError, "temporary"):
-            engine.step()
-        bm = engine.scheduler.block_manager
-        probe = Sequence([2] * 300)
-        self.assertEqual(bm.pending_block_ids, {0})
-        self.assertEqual(bm.hash_to_block_ids, {bm.blocks[0].hash: {0: None}})
-        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0])
         self.assertEqual(engine.step(), ([], 0))
-        self.assertFalse(bm.pending_block_ids)
-        self.assertEqual(len(bm.hash_to_block_ids), 1)
-        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0])
-        engine.step()
+        engine.model_runner.advance = Mock(side_effect=RuntimeError("second chunk"))
+        with self.assertRaisesRegex(RuntimeError, "second chunk"):
+            engine.step()
+        self.assert_engine_failed(engine)
         stats = engine.get_metrics()
-        self.assertEqual((stats["steps"], stats["scheduled_prefill_tokens"]), (3, 300))
+        self.assertEqual((stats["steps"], stats["scheduled_prefill_tokens"]), (1, 128))
+        self.assertEqual(stats["output_tokens"], 0)
 
-    def test_device_batch_preparation_can_retry_without_rescheduling(self):
+    def test_failure_keeps_completed_records_and_cancels_only_unfinished_requests(self):
+        engine = self.engine(max_num_seqs=1)
+        one = SamplingParams(max_tokens=1)
+        first = engine.add_request([1], one)
+        engine.add_request([2], one)
+        engine.add_request([3], one)
+        self.assertEqual(engine.step()[0], [(first, [1])])
+        engine.model_runner.advance = Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            engine.step()
+        self.assert_engine_failed(engine)
+        stats = engine.get_metrics()
+        self.assertEqual(stats["accepted_requests"], 3)
+        self.assertEqual((stats["completed_requests"], stats["cancelled_requests"]), (1, 2))
+        self.assertEqual([row["request_id"] for row in engine.drain_request_metrics()], [first])
+
+    def test_device_preparation_failure_closes_workers_once(self):
         engine = self.engine(num_kvcache_blocks=4)
-        ids = self.shared_pair(engine)
+        self.shared_pair(engine)
         engine._workers = workers = Mock()
         engine.model_runner = runner = Mock()
-        runner.call.side_effect = [BatchPreparationError("encoding"), ([4, 5], [0, 1]), None]
+        runner.call.side_effect = BatchPreparationError("encoding")
         with self.assertRaisesRegex(BatchPreparationError, "encoding"):
             engine.step()
-        workers.close.assert_not_called()
-        bm = engine.scheduler.block_manager
-        probe = Sequence([1] * 513)
-        self.assertEqual(bm.pending_block_ids, {0, 1})
-        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0, 1])
-        self.assertEqual(engine.step()[0], list(zip(ids, [[4], [5]])))
-        self.assertFalse(bm.pending_block_ids)
-        self.assertEqual(bm.get_prefix_cached_blocks(probe), [0, 1])
-        self.assertIs(runner.call.call_args_list[0].args[1], runner.call.call_args_list[1].args[1])
-        self.assertEqual(engine.get_metrics()["steps"], 1)
+        self.assert_engine_failed(engine)
+        self.assertEqual(engine.get_metrics()["steps"], 0)
+        self.assertEqual(engine.get_metrics()["cancelled_requests"], 2)
         engine.exit()
-        workers.close.assert_called_once_with()
+        engine.exit()
+        runner.call.assert_called_once()
+        workers.close.assert_called_once_with(terminate=True)
+        runner.exit.assert_called_once_with()
 
-    def test_close_discards_unexecuted_batch(self):
+    def test_execution_error_survives_cleanup_error(self):
         engine = self.engine()
         self.shared_pair(engine)
-        engine.model_runner.advance = Mock(side_effect=RuntimeError("temporary"))
-        with self.assertRaises(RuntimeError):
+        engine._workers = Mock()
+        engine.model_runner = runner = Mock()
+        failure = RuntimeError("forward failed")
+        runner.call.side_effect = failure
+        runner.exit.side_effect = OSError("teardown failed")
+        with self.assertRaises(RuntimeError) as caught:
             engine.step()
-        engine.exit()
-        engine.exit()
-        self.assert_cold_batch_discarded(engine)
-        with self.assertRaises(RuntimeError):
-            engine.add_request([1], SamplingParams())
+        self.assertIs(caught.exception, failure)
+        self.assert_engine_failed(engine)
+        with self.assertRaisesRegex(RuntimeError, "forward failed.*teardown failed"):
+            engine.step()
+
+    def test_metric_failure_during_generate_requires_a_new_engine(self):
+        for method, counted_steps in (("scheduled", 0), ("processed", 1)):
+            with self.subTest(method=method):
+                engine = self.engine(num_kvcache_blocks=1)
+                with patch.object(engine._metrics, method, side_effect=RuntimeError("metrics failed")):
+                    with self.assertRaisesRegex(RuntimeError, "metrics failed"):
+                        engine.generate([[1]], SamplingParams(max_tokens=2), False)
+                self.assert_engine_failed(engine)
+                stats = engine.get_metrics()
+                self.assertEqual(stats["steps"], counted_steps)
+                self.assertEqual(stats["cancelled_requests"], 1)
+
+    def test_clock_error_before_and_after_scheduling(self):
+        engine = self.engine()
+        one = SamplingParams(max_tokens=1)
+        first = engine.add_request([1], one)
+        with patch.object(engine, "_clock", side_effect=RuntimeError("start time")):
+            with self.assertRaisesRegex(RuntimeError, "start time"):
+                engine.step()
+        self.assertEqual(engine.step()[0], [(first, [1])])
+
+        engine.add_request([2], one)
+        with patch.object(engine, "_clock", side_effect=[0., RuntimeError("finish time")]):
+            with self.assertRaisesRegex(RuntimeError, "finish time"):
+                engine.step()
+        self.assert_engine_failed(engine)
 
     def test_schedule_failure_discards_blocks_reserved_by_waiting_request(self):
         engine = self.engine(num_kvcache_blocks=4)
@@ -168,24 +188,24 @@ class EngineRecoveryTests(unittest.TestCase):
         with patch.object(bm, "allocate", side_effect=fail_after_reservation):
             with self.assertRaisesRegex(RuntimeError, "interrupted admission"):
                 engine.step()
-        self.assert_cold_batch_discarded(engine)
+        self.assert_engine_failed(engine)
         self.assertEqual(engine.get_metrics()["cancelled_requests"], 2)
-        with self.assertRaises(RuntimeError):
-            engine.step()
 
     def test_new_submissions_cannot_consume_outputs_from_interrupted_generate(self):
         engine = self.engine()
-        engine.model_runner.advance = Mock(side_effect=[RuntimeError("temporary"), None, None, None])
-        with self.assertRaisesRegex(RuntimeError, "temporary"):
-            engine.generate([[1]], SamplingParams(max_tokens=2), False)
-        for before_retry in (True, False):
-            with self.subTest(before_retry=before_retry):
-                with self.assertRaisesRegex(RuntimeError, "step"):
-                    engine.generate([[2]], SamplingParams(max_tokens=1), False)
-                with self.assertRaisesRegex(RuntimeError, "step"):
-                    engine.add_request([2], SamplingParams(max_tokens=1))
-                outputs, _ = engine.step()
-                self.assertEqual(len(outputs), 0 if before_retry else 1)
+        # Interrupt generate() between two successful steps, with one token left.
+        progress = Mock()
+        progress.tqdm.return_value.set_postfix.side_effect = RuntimeError("progress failed")
+        with patch.dict("sys.modules", {"tqdm.auto": progress}):
+            with self.assertRaisesRegex(RuntimeError, "progress failed"):
+                engine.generate([[1]], SamplingParams(max_tokens=2))
+        progress.tqdm.return_value.close.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "Drain"):
+            engine.generate([[2]], SamplingParams(max_tokens=1), False)
+        with self.assertRaisesRegex(RuntimeError, "Drain"):
+            engine.add_request([2], SamplingParams(max_tokens=1))
+        outputs, _ = engine.step()
+        self.assertEqual([tokens for _, tokens in outputs], [[1, 1]])
         self.assertEqual(engine.get_metrics()["accepted_requests"], 1)
         self.assertEqual(len(engine.generate([[2]], SamplingParams(max_tokens=1), False)), 1)
 
@@ -204,15 +224,12 @@ class EngineRecoveryTests(unittest.TestCase):
                     engine.step()
                 workers.close.assert_called_once_with(terminate=True)
                 runner.exit.assert_called_once()
-                self.assert_cold_batch_discarded(engine)
-                self.assertEqual(engine.get_metrics()["output_tokens"], 0)
-                self.assertEqual(engine.get_metrics()["cancelled_requests"], 2)
-                with self.assertRaises(RuntimeError):
-                    engine.step()
-                with self.assertRaises(RuntimeError):
-                    engine.add_request([2], SamplingParams())
-                with self.assertRaises(RuntimeError):
-                    engine.generate([[2]], SamplingParams(), False)
+                self.assert_engine_failed(engine)
+                stats = engine.get_metrics()
+                # An invalid result reaches postprocess after the step was counted.
+                self.assertEqual(stats["steps"], int(invalid))
+                self.assertEqual(stats["output_tokens"], 0)
+                self.assertEqual(stats["cancelled_requests"], 2)
                 engine.exit()
                 self.assertEqual(runner.call.call_count, 1)
 

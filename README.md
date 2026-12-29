@@ -179,6 +179,9 @@ If [KV capacity](docs/en/scheduler.md#kv-capacity-per-request) cuts generation
 short, `finish_reason` is `kv_capacity` and the result keeps the last sampled token.
 See [example.py](example.py) for chat templates.
 
+If a [scheduling step fails](docs/en/architecture.md#recovering-from-a-failed-step),
+the engine cancels unfinished requests and closes. Create a new `LLM` instance to continue.
+
 ## Benchmarks
 
 All four examples use the same 20 measured requests. Each `--length-mix` entry specifies

@@ -134,13 +134,16 @@ vocabulary size and the sharded linear dimensions.
 
 ### Recovering from a failed step
 
-If `step()` raises `BatchPreparationError` before dispatch, the next `step()`
-retries the reserved batch in its original order. The same applies to a failed
-simulation clock update. Step counters advance once on success. Keep calling
-`step()` until `is_finished()` before submitting new work, or call `exit()` to
-discard the batch. After a possible partial dispatch or invalid model
-results, the engine stops accepting work, releases resources and propagates
-the error. Create a fresh engine before submitting new work.
+If scheduling, batch execution, metric updates or postprocessing fail inside
+`step()`, the engine cancels unfinished requests, releases resources and
+re-raises the original exception. This includes `BatchPreparationError` before
+dispatch and errors while advancing the CPU simulation clock. The engine
+discards the batch. Create a new `LLM` instance to continue.
+
+If `generate()` stops between steps, for example because a progress update
+fails, the engine may still be open with requests in its queues. In that case,
+call `step()` until `is_finished()` returns true before submitting new work,
+or call `exit()` to cancel the remaining requests.
 
 ## Validation
 

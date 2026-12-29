@@ -163,6 +163,9 @@ if __name__ == "__main__":
 若请求因达到 [KV 容量上限](docs/zh-CN/scheduler.md#单条请求的-kv-容量)而截断，
 `finish_reason` 为 `kv_capacity`，结果保留最后采样的 token。聊天模板用法见 [example.py](example.py)。
 
+若[调度步执行失败](docs/zh-CN/architecture.md#调度步失败后如何处理)，引擎会取消未完成的请求并关闭。
+要继续推理，请重新创建 `LLM` 实例。
+
 ## 基准测试
 
 以下四个示例使用相同的 20 条正式测量请求。`--length-mix` 的每一项按

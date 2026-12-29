@@ -119,9 +119,9 @@ lists `[1, 3]` for `B`. A lookup for `A B C` plus one token returns
 is in `pending_block_ids`. Only rows in the same batch can use the pending KV.
 The scheduler waits for the complete batch to finish before scheduling the next one.
 
-A [retry before dispatch](architecture.md#recovering-from-a-failed-step)
-keeps the original batch and its pending IDs. Shutting down the engine,
-including after a possible partial dispatch, clears both the index and the set.
+When the engine closes, it releases all block references and clears the
+prefix index and `pending_block_ids`. This also applies when a
+[step fails](architecture.md#recovering-from-a-failed-step) before dispatch.
 
 ## Estimate per-GPU capacity
 

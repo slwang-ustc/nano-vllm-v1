@@ -166,7 +166,7 @@ to the front of the queue and prevents new admissions in that step.
 Replays reuse surviving prefixes. Without chunking, every unfinished history
 is shorter than `L`, and `L <= T`. Even after eviction, the whole history fits
 in a step with a full budget. See the [scheduler compatibility tests](../../tests/test_original_scheduler.py)
-and [batch preparation retries](architecture.md#recovering-from-a-failed-step).
+and [how the engine handles a failed step](architecture.md#recovering-from-a-failed-step).
 
 Use `--record-steps` in the serving benchmark to compare `batch_limit`,
 `prefill_budget`, `prefill_tokens` and `decode_tokens`. See the

@@ -110,7 +110,7 @@ def check_idle(engine):
     scheduler = engine.scheduler
     blocks = scheduler.block_manager
     if (not engine.is_finished() or getattr(scheduler, "_inflight", ())
-            or getattr(engine, "_retry_batch", None) or blocks.used_block_ids
+            or blocks.used_block_ids
             or len(blocks.free_block_ids) != len(blocks.blocks)):
         raise RuntimeError("Engine still has requests or live KV blocks")
 

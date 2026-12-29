@@ -144,7 +144,7 @@ KV 使用率是正在使用的物理块数占总块数的比例。
 
 重算时优先复用仍可命中的前缀。关闭分块时，未完成请求的历史长度小于 `L`，且 `L <= T`。
 即使前缀被淘汰，完整历史也能在预算充足的某一步重算，无需临时开启分块。
-参见[调度兼容性测试](../../tests/test_original_scheduler.py)和[批次准备失败后的重试规则](architecture.md#调度步失败后如何处理)。
+参见[调度兼容性测试](../../tests/test_original_scheduler.py)和[调度步失败时的处理规则](architecture.md#调度步失败后如何处理)。
 
 在在线压测中启用 `--record-steps`，即可对照每步的 `batch_limit`、
 `prefill_budget`、`prefill_tokens` 和 `decode_tokens`。

@@ -91,12 +91,16 @@ and end-to-end latency include both waits.
 
 At first admission, a hit on a block in `pending_block_ids` counts as same-step
 reuse. Other hits count as earlier-step reuse. Cancellation leaves those counts
-intact. Retrying the reserved batch or replaying a preempted request does not
-count the hits again.
+intact. Replaying a preempted request does not count the hits again.
 `cache.cached_tokens` includes both sources of reuse. In each request record,
 `cached_tokens = intra_batch_tokens + inter_batch_tokens`. To distinguish
 same-step sharing from previously computed KV, compare the two counts in the
 [three-request experiment](kv-cache.md). Neither count includes output tokens.
+
+The engine records `steps`, `scheduled_prefill_tokens` and `scheduled_decode_tokens`
+after the runner returns and before postprocessing. A batch preparation failure
+leaves these counters unchanged. A later [step failure](architecture.md#recovering-from-a-failed-step)
+preserves counters already updated and records unfinished requests as cancelled.
 
 Set `enable_metrics=True` to retain per-request details. Each record includes
 [`finish_reason`](scheduler.md#kv-capacity-per-request).

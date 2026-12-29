@@ -5,7 +5,6 @@ from math import isfinite
 from time import perf_counter
 
 from nanovllm.config import Config
-from nanovllm.engine.ipc import BatchPreparationError
 from nanovllm.engine.metrics import EngineMetrics
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
@@ -49,7 +48,6 @@ class LLMEngine:
         self._scheduler_config = config
         self._clock = clock
         self._metrics = EngineMetrics(config.enable_metrics, clock())
-        self._retry_batch = None
         self._recovering = False
 
     @classmethod
@@ -72,8 +70,7 @@ class LLMEngine:
 
     def _check_submission(self):
         self._check_open()
-        # An interrupted generate() may have queued work beyond the failed
-        # step. A new call must never take ownership of its remaining outputs.
+        # Drain an interrupted generate() so a new call cannot collect its outputs.
         if self._recovering and not self.is_finished():
             raise RuntimeError("Drain interrupted requests with step() before submitting new work, or exit()")
         self._recovering = False
@@ -98,7 +95,6 @@ class LLMEngine:
                     if self._workers is not None:
                         self._workers.close()
         finally:
-            self._retry_batch = None
             if hasattr(self, "scheduler"):
                 self.scheduler.abort()
             if hasattr(self, "_metrics"):
@@ -134,36 +130,20 @@ class LLMEngine:
     def step(self, *, return_finish_reason: bool = False):
         """Return finished (request ID, token IDs) rows, optionally with a reason, and their total length."""
         self._check_open()
-        if self._retry_batch is None:
-            started = self._clock()
-            try:
-                seqs = self.scheduler.schedule()
-            except BaseException as error:
-                self._fail(error)
-                raise
+        started = self._clock()
+        try:
+            seqs = self.scheduler.schedule()
             if not seqs:
                 return [], 0
-        else:
-            seqs, started = self._retry_batch
-        try:
+
             token_ids, indices = self.model_runner.call("run", seqs)
-        except BaseException as error:
-            if isinstance(error, BatchPreparationError) or (self._workers is None and isinstance(error, Exception)):
-                # No device or worker has seen this batch. Keep the exact writer/
-                # reader ordering and reservations for the next step().
-                self._retry_batch = seqs, started
-                self._recovering = True
-            else:
-                self._fail(error)
-            raise
-        self._retry_batch = None
-        try:
             self._metrics.scheduled(self.scheduler, seqs, started)
             self.scheduler.postprocess(seqs, token_ids, indices)
             self._metrics.processed(seqs, indices, self._clock())
         except BaseException as error:
             self._fail(error)
             raise
+
         outputs = []
         total = 0
         for seq in seqs:
