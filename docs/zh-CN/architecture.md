@@ -75,7 +75,9 @@ if __name__ == "__main__":
 `eos`（`ignore_eos=True` 时跳过）、`max_tokens`、`max_model_len` 和 `kv_capacity`。
 处理聊天消息时，请先按 [example.py](../../example.py) 的示例套用分词器的聊天模板。
 
-手动调度时，`add_request()` 返回请求 ID。`step()` 默认返回本步完成的
+手动调度时，`add_request()` 返回请求 ID。要切换到 `generate()` 处理新提示，请先
+调用 `step()` 直到 `is_finished()` 为真，取回所有带请求 ID 的结果。
+`step()` 默认返回本步完成的
 `(request_id, output_token_ids)` 列表，以及这些已完成请求的输入和输出长度之和。
 `step(return_finish_reason=True)` 将列表中的每项扩展为
 `(request_id, output_token_ids, finish_reason)`，长度之和保持不变。

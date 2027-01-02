@@ -84,6 +84,8 @@ as shown in [example.py](../../example.py).
 For manual scheduling, `add_request()` returns the request ID. By default,
 `step()` returns a list of completed `(request_id, output_token_ids)` pairs and
 the sum of input and output lengths for those requests.
+Before calling `generate()` with new prompts, use `step()` until `is_finished()`
+so that you receive all pending results with their request IDs.
 `step(return_finish_reason=True)` returns
 `(request_id, output_token_ids, finish_reason)` triples with the same token total.
 Use the [metrics API](metrics.md) for actual per-step work and first-token timing.
