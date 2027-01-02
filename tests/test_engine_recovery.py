@@ -191,6 +191,20 @@ class EngineRecoveryTests(unittest.TestCase):
         self.assert_engine_failed(engine)
         self.assertEqual(engine.get_metrics()["cancelled_requests"], 2)
 
+    def test_generate_leaves_manual_requests_for_step(self):
+        engine = self.engine()
+        one = SamplingParams(max_tokens=1)
+        first = engine.add_request([42], SamplingParams(max_tokens=2))
+        with self.assertRaisesRegex(RuntimeError, "step"):
+            engine.generate([[12]], one, False)
+        self.assertEqual(engine.step(), ([], 0))
+        second = engine.add_request([13], one)
+        with self.assertRaisesRegex(RuntimeError, "step"):
+            engine.generate([[12]], one, False)
+        outputs, _ = engine.step()
+        self.assertEqual(dict(outputs), {first: [1, 1], second: [1]})
+        self.assertEqual(len(engine.generate([[12]], one, False)), 1)
+
     def test_new_submissions_cannot_consume_outputs_from_interrupted_generate(self):
         engine = self.engine()
         # Interrupt generate() between two successful steps, with one token left.

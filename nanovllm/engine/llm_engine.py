@@ -208,7 +208,8 @@ class LLMEngine:
         submitted = False
         try:
             arrived = self._clock()
-            self.scheduler.add(seqs)
+            # generate() drains the scheduler and returns results without request IDs.
+            self.scheduler.add(seqs, require_idle=True)
             submitted = True
             for seq in seqs:
                 self._metrics.add(seq, arrived, len(self.scheduler.waiting))

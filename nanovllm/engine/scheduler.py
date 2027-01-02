@@ -54,7 +54,7 @@ class Scheduler:
             "request_hit_rate": self._hit_requests / self._requests if self._requests else 0.0,
         }
 
-    def add(self, seq: Sequence | list[Sequence]) -> None:
+    def add(self, seq: Sequence | list[Sequence], *, require_idle: bool = False) -> None:
         """Validate the entire submission before changing any sequence or queue."""
         seqs = seq if isinstance(seq, list) else [seq]
         bm = self.block_manager
@@ -66,6 +66,8 @@ class Scheduler:
                 raise ValueError(f"Prompt length {len(request)} must be < max_model_len ({self.max_model_len})")
             if len(request) > capacity:
                 raise ValueError(f"Prompt length {len(request)} exceeds KV cache capacity of {capacity} tokens")
+        if require_idle and not self.is_finished():
+            raise RuntimeError("Drain pending requests with step() before calling generate()")
         for request in seqs:
             request.block_size = bm.block_size
         self.waiting.extend(seqs)
